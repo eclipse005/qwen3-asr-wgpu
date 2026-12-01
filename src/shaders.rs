@@ -3436,10 +3436,13 @@ fn prefill_gemm_impl(
         s.push_str(&format!("var<workgroup> Bs: array<f32, {}>;\n", bn * pad));
     }
     if f16_tile {
+        // Naga 30 drops the target vector arity and width on `bitcast<vec2<f16>>(u32)`,
+        // typing the result as scalar `f32`.  Unpack via `unpack2x16float` (exact for
+        // every representable f16) and narrow only the selected lane back to `f16`.
         s.push_str(
             "fn halve_f16(w: u32, odd: bool) -> f16 {\n\
-             \x20 let p = bitcast<vec2<f16>>(w);\n\
-             \x20 return select(p.x, p.y, odd);\n\
+             \x20 let p = unpack2x16float(w);\n\
+             \x20 return f16(select(p.x, p.y, odd));\n\
              }\n",
         );
     } else {
@@ -3645,7 +3648,7 @@ fn prefill_gemm_impl(
                     if f16_tile {
                         let scope = if pf { "p" } else { "i" };
                         t.push_str(&format!(
-                            "let tp_{scope}_{idx}_0 = bitcast<vec2<f16>>({w0}); let tp_{scope}_{idx}_1 = bitcast<vec2<f16>>({w1}); B4[c0{suffix}] = vec4<f16>(tp_{scope}_{idx}_0.x, tp_{scope}_{idx}_0.y, tp_{scope}_{idx}_1.x, tp_{scope}_{idx}_1.y);\n"
+                            "let tp_{scope}_{idx}_0 = unpack2x16float({w0}); let tp_{scope}_{idx}_1 = unpack2x16float({w1}); B4[c0{suffix}] = vec4<f16>(vec4<f32>(tp_{scope}_{idx}_0, tp_{scope}_{idx}_1));\n"
                         ));
                         continue;
                     }
@@ -5472,6 +5475,10 @@ mod stage3_gemm_tests {
                     assert!(src.contains("var c00: f32 = 0.0;"), "{tag}");
                     assert!(src.contains("fn halve_f16"), "{tag}");
                     assert!(
+                        !src.contains("bitcast<vec2<f16>>"),
+                        "{tag}: naga rejects bitcast<vec2<f16>>(u32)"
+                    );
+                    assert!(
                         !src.contains("unpack2x16float(pack2x16float(vec2<f32>("),
                         "{tag}"
                     );
@@ -5535,6 +5542,117 @@ mod stage3_gemm_tests {
             prefill_gemm_bias(true, false),
             prefill_gemm_cfg(true, false, true, false, false, false, false, false)
         );
+    }
+
+    /// Parse and validate WGSL in Naga on the CPU with all capabilities
+    /// enabled, so `f16` / `Warp64` / `Generic` / `binding_array` shaders are
+    /// always type-checked even on GPUs that lack `SHADER_F16` (or headless CI).
+    fn naga_validate(src: &str, what: &str) {
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{what} failed WGSL parse:\n{}", e.emit_to_string(src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{what} failed Naga validation: {e:?}"));
+    }
+
+    #[test]
+    fn naga_validates_all_prefill_gemm_variants_including_f16() {
+        let variants = [
+            ("plain", false, false, false, false, false, false),
+            ("beta", false, true, false, false, false, false),
+            ("transb", true, false, false, false, false, false),
+            ("causal", false, false, false, true, false, false),
+            ("causal_av", true, false, false, false, true, false),
+            ("bias", false, false, true, false, false, false),
+            ("beta_bias", false, true, true, false, false, false),
+            ("w8", false, false, false, false, false, true),
+            ("w8_beta", false, true, false, false, false, true),
+        ];
+        for (name, transb, beta, bias, causal, causal_k, w8) in variants {
+            for tile64 in [false, true] {
+                for use_f16 in [false, true] {
+                    let src = prefill_gemm_cfg(
+                        transb, beta, bias, causal, causal_k, w8, tile64, use_f16,
+                    );
+                    let label = format!(
+                        "prefill_gemm/{name}/tile{}/{}",
+                        if tile64 { 64 } else { 128 },
+                        if use_f16 { "f16" } else { "f32" }
+                    );
+                    naga_validate(&src, &label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn naga_validates_all_subgroup_and_slot_variants() {
+        for mode in [
+            SubgroupMode::None,
+            SubgroupMode::Warp32,
+            SubgroupMode::Warp64,
+            SubgroupMode::Generic,
+        ] {
+            naga_validate(
+                &gemv_mode(1024, 1024, false, mode, 4),
+                &format!("gemv/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_rpwr_mode(1024, 1024, false, mode, 4, 2),
+                &format!("gemv_rpwr/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_w8_mode(1024, 1024, false, mode, 4),
+                &format!("gemv_w8/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_w8_rpwr_mode(1024, 1024, false, mode, 4, 2),
+                &format!("gemv_w8_rpwr/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_split_mode(1024, 1024, mode, 4),
+                &format!("gemv_split/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_norm_mode(1024, 1024, false, mode, 1024, 256, 1e-6),
+                &format!("gemv_norm/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_norm_w8_mode(1024, 1024, false, mode, 1024, 256, 1e-6),
+                &format!("gemv_norm_w8/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_batch_slots_mode(1024, 1024, 4, false, mode),
+                &format!("gemv_batch_slots/{mode:?}"),
+            );
+            naga_validate(
+                &gemv_norm_batch_slots_mode(1024, 1024, 4, false, 1024, 256, 1e-6, mode),
+                &format!("gemv_norm_batch_slots/{mode:?}"),
+            );
+            naga_validate(
+                &softmax_causal_mode(256, mode),
+                &format!("softmax_causal/{mode:?}"),
+            );
+            naga_validate(
+                &softmax_causal_tree_mode(256, 1024, mode),
+                &format!("softmax_causal_tree/{mode:?}"),
+            );
+        }
+        for (name, src) in [
+            ("qkv_extract_slots", qkv_extract_slots(16, 8, 128)),
+            (
+                "gqa_decode_single_slots",
+                gqa_decode_single_slots(16, 8, 128, 256, 2048),
+            ),
+            ("silu_mul_split_slots", silu_mul_split_slots(3072)),
+            ("rms_norm_slots", rms_norm_slots(1024, 256, 512, 4)),
+        ] {
+            naga_validate(&src, name);
+        }
     }
 
     #[test]
