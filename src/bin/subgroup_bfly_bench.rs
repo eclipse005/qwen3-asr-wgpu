@@ -1,4 +1,5 @@
 use anyhow::Result;
+use qwen3_asr_wgpu::gpu::probe_adapters_tiered;
 use wgpu::util::DeviceExt;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -92,8 +93,8 @@ fn main() -> Result<()> {
 }
 
 async fn run(prefer: Option<&str>) -> Result<()> {
-    let instance = wgpu::Instance::default();
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    let probe = probe_adapters_tiered();
+    let adapters = &probe.adapters;
     let adapter = match prefer {
         Some(w) => {
             let w = w.to_lowercase();
@@ -221,7 +222,7 @@ async fn run(prefer: Option<&str>) -> Result<()> {
             rx.recv()??;
             let data = slice.get_mapped_range()?;
             let words: Vec<u32> = data
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             results.push((label, ms, words));

@@ -1,3 +1,4 @@
+use qwen3_asr_wgpu::gpu::probe_adapters_tiered;
 use std::time::Instant;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -11,8 +12,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(prefer: Option<&str>) -> anyhow::Result<()> {
-    let instance = wgpu::Instance::default();
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    let probe = probe_adapters_tiered();
+    let adapters = &probe.adapters;
     let adapter = match prefer {
         Some(w) => {
             let w = w.to_lowercase();

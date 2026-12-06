@@ -1,4 +1,5 @@
 use anyhow::Result;
+use qwen3_asr_wgpu::gpu::probe_adapters_tiered;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
@@ -54,8 +55,8 @@ fn main() -> Result<()> {
 }
 
 async fn run(prefer: Option<&str>) -> Result<()> {
-    let instance = wgpu::Instance::default();
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    let probe = probe_adapters_tiered();
+    let adapters = &probe.adapters;
     let adapter = match prefer {
         Some(w) => {
             let w = w.to_lowercase();

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use qwen3_asr_wgpu::gpu::probe_adapters_tiered;
 use wgpu::util::DeviceExt;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -43,8 +44,8 @@ fn main() -> Result<()> {
 }
 
 async fn run(prefer: Option<&str>) -> Result<()> {
-    let instance = wgpu::Instance::default();
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    let probe = probe_adapters_tiered();
+    let adapters = &probe.adapters;
     anyhow::ensure!(!adapters.is_empty(), "no adapters");
 
     let adapter = match prefer {
@@ -158,7 +159,7 @@ async fn run(prefer: Option<&str>) -> Result<()> {
             rx.recv()??;
             let data = slice.get_mapped_range()?;
             let words: Vec<u32> = data
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             println!("  COMPILED + RAN. out[0..8] = {:?}", &words[..8]);
@@ -292,7 +293,7 @@ async fn correctness(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
     rx.recv()??;
     let data = slice.get_mapped_range()?;
     let got: Vec<f32> = data
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let ok = got.iter().all(|v| (v - expect).abs() < 1e-3);

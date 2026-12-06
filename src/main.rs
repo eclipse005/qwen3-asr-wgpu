@@ -432,10 +432,12 @@ fn main() {
 async fn run() {
     let want = std::env::args().nth(1).map(|s| s.to_lowercase());
 
-    let instance = wgpu::Instance::default();
+    // The shared tier walk: native backend first, D3D12 only on a real miss,
+    // GL last -- so a Vulkan/Metal machine never pays for either.
+    let probe = qwen3_asr_wgpu::gpu::probe_adapters_tiered();
+    let adapters = &probe.adapters;
 
     println!("=== wgpu adapter inventory ===");
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
     for (idx, a) in adapters.iter().enumerate() {
         let i = a.get_info();
         println!(
@@ -446,7 +448,7 @@ async fn run() {
     }
 
     let adapter = adapters
-        .into_iter()
+        .iter()
         .find(|a| match &want {
             Some(w) => a.get_info().name.to_lowercase().contains(w.as_str()),
             None => a.get_info().device_type == wgpu::DeviceType::DiscreteGpu,
@@ -932,11 +934,11 @@ fn correctness_probe(device: &wgpu::Device, queue: &wgpu::Queue, pipe: &wgpu::Co
     let mut finite = true;
     {
         let data = slice.get_mapped_range().unwrap();
-        let got: Vec<f32> = data.chunks_exact(4)
+        let got: Vec<f32> = data.as_chunks::<4>().0.iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let wf: Vec<f32> = w_host.chunks_exact(2)
+        let wf: Vec<f32> = w_host.as_chunks::<2>().0.iter()
             .map(|c| half_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
-        let xf: Vec<f32> = x_host.chunks_exact(4)
+        let xf: Vec<f32> = x_host.as_chunks::<4>().0.iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
 
         for i in 0..N {
@@ -1002,10 +1004,10 @@ fn verify_full_k(
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
 
-    let xf: Vec<f32> = x_host.chunks_exact(4)
+    let xf: Vec<f32> = x_host.as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let whost = f16_bytes(1, rows * cols);
-    let wf: Vec<f32> = whost.chunks_exact(2)
+    let wf: Vec<f32> = whost.as_chunks::<2>().0.iter()
         .map(|c| half_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
 
     let mut report = Vec::new();
@@ -1136,9 +1138,9 @@ fn verify_gemm(
     rx.recv().unwrap().unwrap();
 
     let wraw = f16_bytes(1, 4096 * 1024);
-    let words: Vec<u32> = wraw.chunks_exact(4)
+    let words: Vec<u32> = wraw.as_chunks::<4>().0.iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let af: Vec<f32> = a_host.chunks_exact(4)
+    let af: Vec<f32> = a_host.as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
 
     let mut worst = 0.0f32;
