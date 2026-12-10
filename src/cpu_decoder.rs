@@ -80,16 +80,38 @@ impl Mat {
                 let w_row = &self.data[o * cols..(o + 1) * cols];
                 for (r, y) in orow.iter_mut().enumerate() {
                     let x_row = &xs[r * cols..(r + 1) * cols];
-                    let mut a = [0.0f32; 4];
+                    // Apple silicon: the same four lanes in one `f32x4` register.
+                    // `vmulq` + `vaddq` (not `vfmaq`) keeps the scalar loop's two roundings, and
+                    // the lane sum is the scalar `(a0 + a1) + (a2 + a3)`, so the result is
+                    // bit-identical.
                     let quads = cols / 4;
-                    for q in 0..quads {
-                        let k = q * 4;
-                        a[0] += w_row[k] * x_row[k];
-                        a[1] += w_row[k + 1] * x_row[k + 1];
-                        a[2] += w_row[k + 2] * x_row[k + 2];
-                        a[3] += w_row[k + 3] * x_row[k + 3];
-                    }
-                    let mut s = (a[0] + a[1]) + (a[2] + a[3]);
+                    #[cfg(target_arch = "aarch64")]
+                    let mut s = {
+                        use core::arch::aarch64::*;
+                        let mut a = unsafe { vdupq_n_f32(0.0) };
+                        unsafe {
+                            for q in 0..quads {
+                                let wv = vld1q_f32(w_row.as_ptr().add(q * 4));
+                                let xv = vld1q_f32(x_row.as_ptr().add(q * 4));
+                                a = vaddq_f32(a, vmulq_f32(wv, xv));
+                            }
+                        }
+                        let mut lanes = [0.0f32; 4];
+                        unsafe { vst1q_f32(lanes.as_mut_ptr(), a) };
+                        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+                    };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let mut s = {
+                        let mut a = [0.0f32; 4];
+                        for q in 0..quads {
+                            let k = q * 4;
+                            a[0] += w_row[k] * x_row[k];
+                            a[1] += w_row[k + 1] * x_row[k + 1];
+                            a[2] += w_row[k + 2] * x_row[k + 2];
+                            a[3] += w_row[k + 3] * x_row[k + 3];
+                        }
+                        (a[0] + a[1]) + (a[2] + a[3])
+                    };
                     for k in quads * 4..cols {
                         s += w_row[k] * x_row[k];
                     }
