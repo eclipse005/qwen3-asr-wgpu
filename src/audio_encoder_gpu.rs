@@ -344,6 +344,13 @@ struct Pipes {
     gemm_beta: wgpu::ComputePipeline,
     gemm_bias: wgpu::ComputePipeline,
     gemm_beta_bias: wgpu::ComputePipeline,
+    // 64x64 forms for short utterances: at m=195 the 128-row tile leaves the
+    // tower's 896-wide projections with seven column tiles, i.e. 14
+    // workgroups on the whole GPU.
+    gemm_64: wgpu::ComputePipeline,
+    gemm_beta_64: wgpu::ComputePipeline,
+    gemm_bias_64: wgpu::ComputePipeline,
+    gemm_beta_bias_64: wgpu::ComputePipeline,
     softmax: wgpu::ComputePipeline,
     layernorm: wgpu::ComputePipeline,
     permute: wgpu::ComputePipeline,
@@ -1024,6 +1031,9 @@ impl GpuAudioEncoder {
         let gemm = |transb: bool, beta: bool, bias: bool| {
             shaders::prefill_gemm_cfg(transb, beta, bias, false, false, false, false, use_f16)
         };
+        let gemm64 = |transb: bool, beta: bool, bias: bool| {
+            shaders::prefill_gemm_cfg(transb, beta, bias, false, false, false, true, use_f16)
+        };
         let gemm_layout = gemm_layout(gpu, "enc_gemm", 3, &[2]);
         let gemm_bias_layout = gemm_bias_layout(gpu, "enc_gemm_bias", &[2]);
         // One batch, built on every core: the backend compiles each PSO on the
@@ -1061,6 +1071,30 @@ impl GpuAudioEncoder {
             PipeJob::new(
                 "enc_gemm_beta_bias",
                 gemm(false, true, true),
+                "gemm",
+                Some(&gemm_bias_layout),
+            ),
+            PipeJob::new(
+                "enc_gemm_64",
+                gemm64(false, false, false),
+                "gemm",
+                Some(&gemm_layout),
+            ),
+            PipeJob::new(
+                "enc_gemm_beta_64",
+                gemm64(false, true, false),
+                "gemm",
+                Some(&gemm_layout),
+            ),
+            PipeJob::new(
+                "enc_gemm_bias_64",
+                gemm64(false, false, true),
+                "gemm",
+                Some(&gemm_bias_layout),
+            ),
+            PipeJob::new(
+                "enc_gemm_beta_bias_64",
+                gemm64(false, true, true),
                 "gemm",
                 Some(&gemm_bias_layout),
             ),
@@ -1106,6 +1140,10 @@ impl GpuAudioEncoder {
             gemm_beta: take("enc_gemm_beta")?,
             gemm_bias: take("enc_gemm_bias")?,
             gemm_beta_bias: take("enc_gemm_beta_bias")?,
+            gemm_64: take("enc_gemm_64")?,
+            gemm_beta_64: take("enc_gemm_beta_64")?,
+            gemm_bias_64: take("enc_gemm_bias_64")?,
+            gemm_beta_bias_64: take("enc_gemm_beta_bias_64")?,
             softmax: take("enc_softmax")?,
             layernorm: take("enc_layernorm")?,
             permute: take("enc_permute")?,
@@ -2302,11 +2340,15 @@ impl GpuAudioEncoder {
         bias: Option<&wgpu::Buffer>,
         name: &str,
     ) {
-        let pipe = if bias.is_some() {
-            &self.p.gemm_beta_bias
-        } else {
-            &self.p.gemm_beta
+        let tile64 = gpu.use_tile64(m);
+        let pipe = match (tile64, bias.is_some()) {
+            (true, true) => &self.p.gemm_beta_bias_64,
+            (true, false) => &self.p.gemm_beta_64,
+            (false, true) => &self.p.gemm_beta_bias,
+            (false, false) => &self.p.gemm_beta,
         };
+        let bm = if tile64 { 64 } else { GEMM_BM };
+        let bn = if tile64 { 64 } else { GEMM_BN };
         self.dispatch_gemm(
             gpu,
             enc,
@@ -2322,8 +2364,9 @@ impl GpuAudioEncoder {
             0,
             0,
             1,
-            (n / GEMM_BN) as u32,
-            (align(m, GEMM_BM) / GEMM_BM) as u32,
+            (n / bn) as u32,
+            (align(m, bm) / bm) as u32,
+            bm,
             bias,
             name,
         );
@@ -2427,11 +2470,15 @@ impl GpuAudioEncoder {
         bias: Option<&wgpu::Buffer>,
         name: &str,
     ) {
-        let pipe = if bias.is_some() {
-            &self.p.gemm_bias
-        } else {
-            &self.p.gemm
+        let tile64 = gpu.use_tile64(m);
+        let pipe = match (tile64, bias.is_some()) {
+            (true, true) => &self.p.gemm_bias_64,
+            (true, false) => &self.p.gemm_64,
+            (false, true) => &self.p.gemm_bias,
+            (false, false) => &self.p.gemm,
         };
+        let bm = if tile64 { 64 } else { GEMM_BM };
+        let bn = if tile64 { 64 } else { GEMM_BN };
         self.dispatch_gemm(
             gpu,
             enc,
@@ -2447,8 +2494,9 @@ impl GpuAudioEncoder {
             0,
             0,
             1,
-            (n / GEMM_BN) as u32,
-            (align(m, GEMM_BM) / GEMM_BM) as u32,
+            (n / bn) as u32,
+            (align(m, bm) / bm) as u32,
+            bm,
             bias,
             name,
         );
@@ -2473,6 +2521,7 @@ impl GpuAudioEncoder {
             1,
             (l.n_all / GEMM_BN) as u32,
             (l.m_pad / GEMM_BM) as u32,
+            GEMM_BM,
             None,
             "cgemm",
         );
@@ -2712,7 +2761,8 @@ impl GpuAudioEncoder {
         name: &str,
     ) {
         self.dispatch_gemm(
-            gpu, enc, pipe, a, w, c, m, n, k, ldc, bsa, bsb, bsc, batch, gx, gy, None, name,
+            gpu, enc, pipe, a, w, c, m, n, k, ldc, bsa, bsb, bsc, batch, gx, gy, GEMM_BM, None,
+            name,
         );
     }
 
@@ -2735,6 +2785,7 @@ impl GpuAudioEncoder {
         batch: usize,
         gx: u32,
         gy: u32,
+        bm: usize,
         bias: Option<&wgpu::Buffer>,
         name: &str,
     ) {
@@ -2744,7 +2795,7 @@ impl GpuAudioEncoder {
             &self.u_gd,
             (slot * 256) as u64,
             bytemuck::bytes_of(&GDims {
-                m: align(m, GEMM_BM) as u32,
+                m: align(m, bm) as u32,
                 n: n as u32,
                 k: k as u32,
                 ldc: ldc as u32,
