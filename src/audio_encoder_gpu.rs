@@ -118,7 +118,6 @@ struct ExCfg {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SmCfg {
-    s: u32,
     wlen: u32,
     wpad: u32,
     n_win: u32,
@@ -126,6 +125,7 @@ struct SmCfg {
     _a: u32,
     _b: u32,
     _c: u32,
+    _d: u32,
 }
 
 #[repr(C)]
@@ -135,10 +135,10 @@ struct WinCfg {
     wpad: u32,
     hd: u32,
     n_win: u32,
-    s: u32,
     acols: u32,
     pad_n: u32,
     _a: u32,
+    _b: u32,
 }
 
 #[repr(C)]
@@ -583,6 +583,7 @@ struct LayerCtx<'a> {
     geom: Geom,
     s_pad: usize,
     acols: usize,
+    win_valid: &'a wgpu::Buffer,
     h: &'a wgpu::Buffer,
     normed: &'a wgpu::Buffer,
     norm2: &'a wgpu::Buffer,
@@ -625,6 +626,8 @@ struct EncScratch {
     gu: wgpu::Buffer,
     gact: wgpu::Buffer,
     out_emb: wgpu::Buffer,
+    cap_win_valid: usize,
+    win_valid: wgpu::Buffer,
     cap_z_blocks: usize,
     qp: wgpu::Buffer,
     kt: wgpu::Buffer,
@@ -654,6 +657,8 @@ impl EncScratch {
             gu: storage("enc.gu"),
             gact: storage("enc.gact"),
             out_emb: storage("enc.out"),
+            cap_win_valid: 0,
+            win_valid: storage("enc.win_valid"),
             cap_z_blocks: 0,
             qp: storage("enc.qp"),
             kt: storage("enc.kt"),
@@ -671,6 +676,7 @@ impl EncScratch {
         gpu: &Gpu,
         mel_bytes: u64,
         s_pad: usize,
+        n_win: usize,
         z_blocks: usize,
         words: &impl Fn(usize) -> u64,
         (cf, dm, qkv_cols, acols, gu_pad, inter_pad, out_dim, wpad, hd, hd_pad): (
@@ -711,6 +717,10 @@ impl EncScratch {
             }
             self.cap_s_pad = s_pad;
         }
+        if n_win > self.cap_win_valid {
+            self.win_valid = gpu.storage("enc.win_valid", (n_win * 4) as u64);
+            self.cap_win_valid = n_win;
+        }
         if z_blocks > self.cap_z_blocks {
             let win: [(&str, &mut wgpu::Buffer, u64); 6] = [
                 ("enc.qp", &mut self.qp, (z_blocks * wpad * hd * 2) as u64),
@@ -750,6 +760,7 @@ impl EncScratch {
 /// per utterance (it is per-utterance work anyway) and then a single transformer
 /// pass over all of their token blocks, which is where the GEMMs get their rows.
 struct XfBufs<'a> {
+    win_valid: &'a wgpu::Buffer,
     h: &'a wgpu::Buffer,
     normed: &'a wgpu::Buffer,
     norm2: &'a wgpu::Buffer,
@@ -1374,6 +1385,13 @@ impl GpuAudioEncoder {
         );
         let s_pad = align(s_total, GEMM_BM);
         let n_win = s_total / wlen;
+        let valids = window_valids(&lens, wlen);
+        assert_eq!(
+            valids.len(),
+            n_win,
+            "batch window count {n_win} != per-utterance windows {}",
+            valids.len()
+        );
         let geom = Geom {
             s: s_total,
             wlen,
@@ -1396,6 +1414,7 @@ impl GpuAudioEncoder {
             gpu,
             0,
             s_pad,
+            n_win,
             z_blocks,
             &words,
             (
@@ -1429,6 +1448,7 @@ impl GpuAudioEncoder {
         let gu = self.scratch.gu.clone();
         let gact = self.scratch.gact.clone();
         let out_emb = self.scratch.out_emb.clone();
+        let win_valid = self.scratch.win_valid.clone();
 
         // The conv stem, one utterance at a time, straight into its block.
         for (i, &(mel, n_mels, n_frames)) in utts.iter().enumerate() {
@@ -1440,7 +1460,12 @@ impl GpuAudioEncoder {
             );
         }
 
+        // Upload after the per-utterance conv stages: those run `encode_stage`
+        // with their own single-window bounds and must not overwrite this pass's
+        // per-block bounds.
+        gpu.upload(&win_valid, &u32_bytes(&valids));
         let b = XfBufs {
+            win_valid: &win_valid,
             h: &h_dst,
             normed: &normed,
             norm2: &norm2,
@@ -1528,6 +1553,8 @@ impl GpuAudioEncoder {
         let gu_pad = align(2 * inter, GEMM_BM);
         let wlen = tpc * (self.window_infer / cs);
         let n_win = n_total.div_ceil(wlen);
+        let valids = window_valids(&[n_total], wlen);
+        assert_eq!(valids.len(), n_win, "single window count");
         let geom = Geom {
             s: n_total,
             wlen,
@@ -1544,6 +1571,7 @@ impl GpuAudioEncoder {
             gpu,
             (mel_f16.len() * 2) as u64,
             s_pad,
+            n_win,
             z_blocks,
             &words,
             (
@@ -1570,6 +1598,10 @@ impl GpuAudioEncoder {
         let gu = self.scratch.gu.clone();
         let gact = self.scratch.gact.clone();
         let out_emb = self.scratch.out_emb.clone();
+        let win_valid = self.scratch.win_valid.clone();
+        if conv_into.is_none() {
+            gpu.upload(&win_valid, &u32_bytes(&valids));
+        }
         gpu.upload(&mel_buf, &weights::words_bytes(&mel_f16));
 
         for (i, (rows, lin, by_channel)) in [
@@ -1594,6 +1626,7 @@ impl GpuAudioEncoder {
         }
 
         let xb = XfBufs {
+            win_valid: &win_valid,
             h: &h_buf,
             normed: &normed,
             norm2: &norm2,
@@ -1771,6 +1804,7 @@ impl GpuAudioEncoder {
             geom,
             s_pad,
             acols,
+            win_valid: b.win_valid,
             h: b.h,
             normed: b.normed,
             norm2: b.norm2,
@@ -1817,17 +1851,16 @@ impl GpuAudioEncoder {
                     wpad: wpad as u32,
                     hd: hd as u32,
                     n_win: geom.n_win as u32,
-                    s: n_total as u32,
                     acols: acols as u32,
                     pad_n: hd_pad as u32,
                     _a: 0,
+                    _b: 0,
                 }),
             );
             gpu.queue.write_buffer(
                 &self.u_sm,
                 0,
                 bytemuck::bytes_of(&SmCfg {
-                    s: n_total as u32,
                     wlen: wlen as u32,
                     wpad: wpad as u32,
                     n_win: geom.n_win as u32,
@@ -1835,6 +1868,7 @@ impl GpuAudioEncoder {
                     _a: 0,
                     _b: 0,
                     _c: 0,
+                    _d: 0,
                 }),
             );
             gpu.queue.write_buffer(
@@ -2129,6 +2163,10 @@ impl GpuAudioEncoder {
                             binding: 6,
                             resource: self.u_wp.as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: ctx.win_valid.as_entire_binding(),
+                        },
                     ],
                 },
             );
@@ -2187,6 +2225,10 @@ impl GpuAudioEncoder {
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: self.u_sm.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: ctx.win_valid.as_entire_binding(),
                         },
                     ],
                 },
@@ -3222,6 +3264,26 @@ fn align(v: usize, a: usize) -> usize {
     v.div_ceil(a) * a
 }
 
+/// Valid token count for every attention window of one or more utterances.
+///
+/// Each utterance occupies `ceil(n / wlen)` whole windows; every window is full
+/// except that utterance's last one.  A packed transformer pass lays utterance
+/// blocks back-to-back, so the global token count cannot tell an interior
+/// block's tail from a real token — the per-window bound can, and the shaders
+/// mask both rows and keys by it.
+fn window_valids(lens: &[usize], wlen: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &n in lens {
+        let mut left = n;
+        while left > 0 {
+            let v = left.min(wlen);
+            out.push(v as u32);
+            left -= v;
+        }
+    }
+    out
+}
+
 fn pad_even(v: usize) -> usize {
     if v % 2 == 1 {
         v + 1
@@ -3245,4 +3307,23 @@ fn upload_f16(up: &mut BulkUpload, label: &str, v: &[f16]) -> Result<wgpu::Buffe
     let b = up.storage(label, (v.len() * 2) as u64);
     up.upload(&b, &weights::words_bytes(v))?;
     Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_valids;
+
+    #[test]
+    fn window_valids_marks_each_utterances_tail_window() {
+        // A single utterance keeps the old global rule: full windows, then the
+        // remainder (and no extra window for an exact multiple).
+        assert_eq!(window_valids(&[195], 104), vec![104, 91]);
+        assert_eq!(window_valids(&[208], 104), vec![104, 104]);
+        // Packed blocks: the first block's tail is 26 even though more tokens
+        // follow it in the global pass; the second block has its own tail 52.
+        assert_eq!(
+            window_valids(&[130, 260], 104),
+            vec![104, 26, 104, 104, 52]
+        );
+    }
 }

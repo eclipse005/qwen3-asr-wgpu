@@ -4919,14 +4919,18 @@ fn extract(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// ```
 ///
 /// `z = head·n_win + win` and rows are `win·wlen + row` in the global token
-/// axis; rows/keys past a short last window are **zeroed**, which is what lets
-/// the softmax mask them by a loop bound.  The `j` axis is padded to `hd_pad`
-/// (= `GEMM_BN`) because the AV GEMM's `n` must be a whole 128-wide tile.
+/// axis; rows/keys past the window's valid token count (`Valid[win]`) are
+/// **zeroed**, which is what lets the softmax mask them by a loop bound.  The
+/// count is per window rather than derived from the total token count so a
+/// packed block of utterances can mask each utterance's own tail window.
+/// The `j` axis is padded to `hd_pad` (= `GEMM_BN`) because the AV GEMM's `n`
+/// must be a whole 128-wide tile.
 ///
-/// Bindings: 0 = Q, 1 = K, 2 = V, 3 = qp, 4 = kt, 5 = vp, 6 = `WinCfg`.
+/// Bindings: 0 = Q, 1 = K, 2 = V, 3 = qp, 4 = kt, 5 = vp, 6 = `WinCfg`,
+/// 7 = per-window valid token counts.
 pub fn audio_win_pack() -> String {
-    "struct WinCfg { wlen: u32, wpad: u32, hd: u32, n_win: u32, s: u32, acols: u32,
-                pad_n: u32, _a: u32 };
+    "struct WinCfg { wlen: u32, wpad: u32, hd: u32, n_win: u32, acols: u32,
+                pad_n: u32, _a: u32, _b: u32 };
 
 @group(0) @binding(0) var<storage, read>       Q:  array<u32>;
 @group(0) @binding(1) var<storage, read>       K:  array<u32>;
@@ -4935,6 +4939,7 @@ pub fn audio_win_pack() -> String {
 @group(0) @binding(4) var<storage, read_write> Kt: array<u32>;
 @group(0) @binding(5) var<storage, read_write> Vp: array<u32>;
 @group(0) @binding(6) var<uniform>             cfg: WinCfg;
+@group(0) @binding(7) var<storage, read>       Valid: array<u32>;
 
 @compute @workgroup_size(16, 16)
 fn win_pack(@builtin(workgroup_id) wid: vec3<u32>,
@@ -4947,7 +4952,7 @@ fn win_pack(@builtin(workgroup_id) wid: vec3<u32>,
     let hd2 = cfg.hd / 2u;
     let wpad2 = cfg.wpad / 2u;
     if (2u * rp >= cfg.wpad) { return; }
-    let valid = min(cfg.wlen, cfg.s - win * cfg.wlen);
+    let valid = Valid[win];
     let j0 = 2u * jw;
     let in_range = j0 < cfg.hd;            // the head-dim padding stays zero
 
@@ -5006,18 +5011,21 @@ fn win_pack(@builtin(workgroup_id) wid: vec3<u32>,
 /// a per-head `s_pad` stride with a per-window one, which is why its `A`
 /// operand addressing never lined up.)
 ///
-/// The reference runs each window over `min(wlen, s - win·wlen)` tokens, so a
-/// short last window must **not** see the padded keys: the loops run to `valid`
-/// and everything past it is written zero.
+/// The reference runs each window over its own valid token count (`Valid[win]`),
+/// so a short window must **not** see the padded keys: the loops run to `valid`
+/// and everything past it is written zero.  The bound is per window so every
+/// utterance block in a packed pass masks its own tail, not just the last one.
 ///
-/// Bindings: 0 = scores, 1 = probs, 2 = `SmCfg { s, wlen, wpad, n_win, scale }`.
+/// Bindings: 0 = scores, 1 = probs, 2 = `SmCfg { wlen, wpad, n_win, scale }`,
+/// 3 = per-window valid token counts.
 pub fn audio_window_softmax() -> String {
-    "struct SmCfg { s: u32, wlen: u32, wpad: u32, n_win: u32, scale: f32,
-                _a: u32, _b: u32, _c: u32 };
+    "struct SmCfg { wlen: u32, wpad: u32, n_win: u32, scale: f32,
+                _a: u32, _b: u32, _c: u32, _d: u32 };
 
 @group(0) @binding(0) var<storage, read>       Sc:  array<u32>;
 @group(0) @binding(1) var<storage, read_write> Out: array<u32>;
 @group(0) @binding(2) var<uniform>             cfg: SmCfg;
+@group(0) @binding(3) var<storage, read>       Valid: array<u32>;
 
 fn half_at(v: vec2<f32>, i: u32) -> f32 { return select(v.x, v.y, (i & 1u) == 1u); }
 
@@ -5028,7 +5036,7 @@ fn softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (row >= cfg.wpad) { return; }
     let z = gid.y;
     let win = z % cfg.n_win;
-    let valid = min(cfg.wlen, cfg.s - win * cfg.wlen);
+    let valid = Valid[win];
     let base = z * (cfg.wpad * (cfg.wpad / 2u)) + row * (cfg.wpad / 2u);
     // Keys past `valid` contribute nothing even for a live row, and a row past
     // `valid` has no consumer at all — write both as zero.
@@ -5653,6 +5661,12 @@ mod stage3_gemm_tests {
         ] {
             naga_validate(&src, name);
         }
+    }
+
+    #[test]
+    fn naga_validates_audio_window_shaders() {
+        naga_validate(&audio_win_pack(), "audio_win_pack");
+        naga_validate(&audio_window_softmax(), "audio_window_softmax");
     }
 
     #[test]
