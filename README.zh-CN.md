@@ -73,7 +73,7 @@ transcribe --model ./Qwen3-ASR-0.6B-hf --wav ./audio.wav
 | `--lang <name>` | 语言，如 `zh`、`English`；不填则自动识别 |
 | `--prompt <text>` | 上下文 / 热词（领域词、人名），经 system 消息偏置转写结果 |
 | `--max-new <n>` | 生成上限（token 数），默认 2048 |
-| `--device <name>` | `auto`（默认：先独显再集显，都打不开才用 CPU）、`cpu`、`gpu`（先独显再集显，没有或打不开就报错），或 `vulkan[:i]` / `dx12` / 适配器名子串 |
+| `--device <name>` | `auto`（默认：先原生层，独显再集显；都打不开才退到 Windows 的 `dx12` 和 `gl`，再不行用 CPU）、`cpu`、`gpu`（同样顺序，打不开就报错），或 `vulkan[:i]` / `dx12` / 适配器名子串 |
 | `--list-devices` | 列出本机可用设备 |
 
 ### 单个 / 列表 / manifest

@@ -73,7 +73,7 @@ The run prints the device in use (GPU or CPU), timings and the recognized langua
 | `--lang <name>` | Language such as `zh` or `English`; omit for automatic detection |
 | `--prompt <text>` | Context / hot words (domain terms, names) that bias transcription through the system message |
 | `--max-new <n>` | Generation cap in tokens, default 2048 |
-| `--device <name>` | `auto` (default: discrete GPU, then integrated, else CPU), `cpu`, `gpu` (discrete then integrated, error if none opens), or `vulkan[:i]` / `dx12` / a name substring |
+| `--device <name>` | `auto` (default: native tier first — discrete GPU, then integrated — falling through to `dx12` on Windows / `gl` only if no device above opens, else CPU), `cpu`, `gpu` (same tier walk, error if none opens), or `vulkan[:i]` / `dx12` / a name substring |
 | `--list-devices` | List the devices usable on this machine |
 
 ### One file, a list, or a manifest

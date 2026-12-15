@@ -280,6 +280,55 @@ pub struct ProbedAdapters {
     pub adapters: Vec<wgpu::Adapter>,
 }
 
+/// One tier's probe result: the adapters found, with the instances that own
+/// them, and whether any of them is a real GPU.
+struct TierProbe {
+    _instances: Vec<wgpu::Instance>,
+    adapters: Vec<wgpu::Adapter>,
+}
+
+impl TierProbe {
+    fn has_real_gpu(&self) -> bool {
+        self.adapters
+            .iter()
+            .any(|adapter| is_real_gpu(adapter.get_info().device_type))
+    }
+}
+
+/// Probe one tier, best backend first, stopping at the first backend that
+/// exposes a real GPU.
+///
+/// A backend that found nothing is dropped -- with the driver it loaded --
+/// before the next backend is initialized.  Stopping inside the tier is what
+/// keeps an Apple Metal run from also initializing Vulkan (and MoltenVK) once
+/// Metal has already produced the GPU `auto` would pick: later backends in the
+/// same tier rank lower, so they cannot change that pick.
+fn probe_tier(tier: &BackendTier) -> TierProbe {
+    let mut instances: Vec<wgpu::Instance> = Vec::new();
+    let mut adapters: Vec<wgpu::Adapter> = Vec::new();
+    for &backend in &tier.backends {
+        let (instance, found) = probe_backend(backend);
+        if found.is_empty() {
+            // Nothing here: drop the instance -- and the driver it loaded --
+            // before the next backend is initialized.
+            drop(instance);
+            continue;
+        }
+        let real_gpu = found
+            .iter()
+            .any(|adapter| is_real_gpu(adapter.get_info().device_type));
+        instances.push(instance);
+        adapters.extend(found);
+        if real_gpu {
+            break;
+        }
+    }
+    TierProbe {
+        _instances: instances,
+        adapters,
+    }
+}
+
 /// Walk `plan`, stopping at the first tier that exposes a real GPU.
 ///
 /// Every backend gets its own `wgpu::Instance`, and one that found nothing is
@@ -287,34 +336,16 @@ pub struct ProbedAdapters {
 /// That is what keeps a Vulkan run from ever loading the WGL loader or the D3D12
 /// driver: the tier below is only initialized when the tier above exposed no
 /// real GPU, which is exactly the iGPU-only laptop and Apple Silicon case where
-/// `DiscreteGpu` alone would walk on into D3D12 (~1 s) and GL.
-///
-/// A selector that matches nothing never moves the walk on by itself: the plan
-/// is decided up front, so a miss is reported against the adapters actually
-/// returned (see [`Gpu::new_with`]).
+/// `DiscreteGpu` alone would walk on into D3D12 (~1 s) and GL.  Within a tier,
+/// [`probe_tier`] stops at the first backend that exposes a real GPU.
 fn probe_plan(plan: &[BackendTier]) -> ProbedAdapters {
     let mut instances: Vec<wgpu::Instance> = Vec::new();
     let mut adapters: Vec<wgpu::Adapter> = Vec::new();
     for tier in plan {
-        let mut probed: Vec<(wgpu::Instance, Vec<wgpu::Adapter>)> = Vec::new();
-        for &backend in &tier.backends {
-            let (instance, found) = probe_backend(backend);
-            if found.is_empty() {
-                // Nothing here: drop the instance -- and the driver it loaded --
-                // before the next backend is initialized.
-                drop(instance);
-                continue;
-            }
-            probed.push((instance, found));
-        }
-        let real_gpu = probed
-            .iter()
-            .flat_map(|(_, found)| found)
-            .any(|adapter| is_real_gpu(adapter.get_info().device_type));
-        for (instance, found) in probed {
-            instances.push(instance);
-            adapters.extend(found);
-        }
+        let probe = probe_tier(tier);
+        let real_gpu = probe.has_real_gpu();
+        instances.extend(probe._instances);
+        adapters.extend(probe.adapters);
         if real_gpu {
             break;
         }
@@ -336,15 +367,123 @@ pub fn probe_adapters_tiered() -> ProbedAdapters {
 }
 
 fn list_names(adapters: &[wgpu::Adapter]) -> String {
-    adapters
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let info = a.get_info();
-            format!("#{i} {} ({:?}, {:?})", info.name, info.backend, info.device_type)
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut names = Vec::new();
+    push_names(&mut names, adapters);
+    names.join(", ")
+}
+
+fn push_names(out: &mut Vec<String>, adapters: &[wgpu::Adapter]) {
+    for adapter in adapters {
+        let info = adapter.get_info();
+        let i = out.len();
+        out.push(format!(
+            "#{i} {} ({:?}, {:?})",
+            info.name, info.backend, info.device_type
+        ));
+    }
+}
+
+type OpenedDevice = (
+    wgpu::AdapterInfo,
+    wgpu::Limits,
+    wgpu::Device,
+    wgpu::Queue,
+);
+
+/// Try every candidate in rank order until one opens.  `announce` prints the
+/// skip line; it is on when another adapter (or another tier) will still be
+/// tried after a failure.
+async fn try_open_adapters(
+    candidates: &[&wgpu::Adapter],
+    announce: bool,
+    opened: &mut Option<OpenedDevice>,
+    skipped: &mut Option<anyhow::Error>,
+) {
+    for adapter in candidates {
+        let info = adapter.get_info();
+        let features = adapter.features();
+        let limits = adapter.limits();
+        match adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("qwen3-asr-wgpu"),
+                // `BUFFER_BINDING_ARRAY` is what lets one batched dispatch
+                // reach every slot's own buffer (`Xs[wgid.z]`) instead of
+                // packing the slots into one allocation and re-deriving a
+                // stride in every kernel -- see `shaders::gemv_batch_slots`.
+                required_features: features
+                    & (wgpu::Features::TIMESTAMP_QUERY
+                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+                        | wgpu::Features::SUBGROUP
+                        | wgpu::Features::BUFFER_BINDING_ARRAY
+                        | wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY
+                        | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+                        | wgpu::Features::SHADER_F16
+                        | wgpu::Features::PIPELINE_CACHE),
+                required_limits: limits.clone(),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok((device, queue)) => {
+                *opened = Some((info, limits, device, queue));
+                return;
+            }
+            Err(e) => {
+                if announce {
+                    eprintln!(
+                        "qwen3-asr: skip {} ({:?}, {:?}): {e:#}",
+                        info.name, info.backend, info.device_type
+                    );
+                }
+                *skipped = Some(e.into());
+            }
+        }
+    }
+}
+
+/// Select from the combined tier-walk list for a pinned selector: a raw
+/// `#index` or a runtime (`vulkan:1`).  `Auto` and name searches walk tier by
+/// tier in [`Gpu::new_with`].
+fn select_candidates<'a>(
+    selector: &DeviceSelector,
+    adapters: &'a [wgpu::Adapter],
+) -> Result<Vec<&'a wgpu::Adapter>> {
+    match selector {
+        DeviceSelector::Index(i) => {
+            let adapter = adapters.get(*i).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device #{i} does not exist ({} adapter(s) visible: {})",
+                    adapters.len(),
+                    list_names(adapters)
+                )
+            })?;
+            Ok(vec![adapter])
+        }
+        DeviceSelector::Runtime { index, .. } => {
+            let mut hits: Vec<&wgpu::Adapter> = adapters
+                .iter()
+                .filter(|a| selector.matches(&a.get_info()))
+                .collect();
+            if hits.is_empty() {
+                bail!(
+                    "no adapter matching {selector:?} (visible: {})",
+                    list_names(adapters)
+                );
+            }
+            hits.sort_by_key(|a| rank(&a.get_info()));
+            let adapter = hits.get(*index).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "that runtime has {} device(s), index {index} is out of range",
+                    hits.len()
+                )
+            })?;
+            Ok(vec![adapter])
+        }
+        DeviceSelector::Auto | DeviceSelector::Name(_) | DeviceSelector::Cpu => {
+            unreachable!("pinned selectors only: {selector:?}")
+        }
+    }
 }
 
 /// One enumerated adapter — everything you need to *choose* a device, and to
@@ -416,7 +555,8 @@ impl DeviceInfo {
 
 /// Every adapter the [`DeviceSelector::Auto`] tier walk exposes, in probe order —
 /// the order [`DeviceSelector::Index`] indexes into.  Tiers are walked until one
-/// exposes a real GPU, so this is the same list `auto` picks from and never
+/// exposes a real GPU, so this is the list `auto` picks from when a device in it
+/// opens (an `Auto` open failure falls through to the lower tiers), and it never
 /// initializes D3D12 or GL on a machine whose native backend is enough.  Note
 /// this is one entry per *(device, graphics API)* pair: the same physical GPU
 /// appears once per API it is reachable through.
@@ -546,6 +686,11 @@ impl Gpu {
     /// The explicit form: choose a runtime (`vulkan`, `dx12`, `metal`, `gl`) and
     /// which device of it, or a raw index / name.
     ///
+    /// `Auto` walks the OS-native tier first and only falls through to the
+    /// compatibility tier (D3D12 on Windows) and GL when no device above opens;
+    /// within a tier it stops at the first backend that exposes a real GPU.  A
+    /// named adapter searches tiers in the same order until its name matches.
+    ///
     /// Shorthand: `Gpu::new(Some("vulkan:1"))`.
     pub async fn new_with(selector: DeviceSelector) -> Result<Self> {
         if selector == DeviceSelector::Cpu {
@@ -554,114 +699,110 @@ impl Gpu {
                  use WgpuAsr::load_on(.., DeviceSelector::Cpu) or `transcribe --cpu-dec`"
             );
         }
-        let t = std::time::Instant::now();
         // One backend per `wgpu::Instance`, and only the tiers the plan needs: a
         // losing backend's instance — and the driver it loaded — is dropped while
-        // probing, so the device below is the only thing that keeps a backend
-        // alive.  `probe` is that winning instance; `Device`/`Queue` share its
-        // `wgpu_core::Global`, so it stays loaded for as long as the device does
-        // and no further.
+        // probing.  Once `request_device` succeeds, the device's
+        // `wgpu_core::Global` keeps the winning backend loaded.
         let plan = backend_plan(Some(&selector));
-        let probe = probe_plan(&plan);
-        crate::load_trace::note("gpu: instance + enumerate", t);
-        let adapters = &probe.adapters;
-        if adapters.is_empty() {
-            bail!(
-                "no wgpu adapters found (selector {selector:?}, probed {}); try listing them first",
-                plan_label(&plan)
-            );
-        }
-
-        // `Auto` walks every real GPU, discrete before integrated. A named
-        // adapter or a runtime index stays on that one device.
-        let candidates: Vec<&wgpu::Adapter> = match &selector {
-            DeviceSelector::Index(i) => vec![adapters.get(*i).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "device #{i} does not exist ({} adapter(s) visible: {})",
-                    adapters.len(),
-                    list_names(adapters)
-                )
-            })?],
-            sel => {
-                let mut hits: Vec<&wgpu::Adapter> = adapters
-                    .iter()
-                    .filter(|a| sel.matches(&a.get_info()))
-                    .filter(|a| {
-                        !matches!(sel, DeviceSelector::Auto)
-                            || is_real_gpu(a.get_info().device_type)
-                    })
-                    .collect();
-                if hits.is_empty() {
-                    let hint = if matches!(sel, DeviceSelector::Auto) {
-                        String::new()
-                    } else {
-                        format!(" matching {sel:?}")
-                    };
-                    bail!("no adapter{hint} (visible: {})", list_names(adapters));
-                }
-                hits.sort_by_key(|a| rank(&a.get_info()));
-                match sel {
-                    DeviceSelector::Runtime { index, .. } => {
-                        vec![hits.get(*index).copied().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "that runtime has {} device(s), index {index} is out of range",
-                                hits.len()
-                            )
-                        })?]
-                    }
-                    DeviceSelector::Auto => hits,
-                    _ => vec![hits[0]],
-                }
-            }
-        };
-
-        let t = std::time::Instant::now();
-        let mut opened = None;
+        let mut probe_time = std::time::Duration::ZERO;
+        let mut open_time = std::time::Duration::ZERO;
+        let mut opened: Option<OpenedDevice> = None;
         let mut skipped: Option<anyhow::Error> = None;
-        for adapter in &candidates {
-            let info = adapter.get_info();
-            let features = adapter.features();
-            let limits = adapter.limits();
-            match adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("qwen3-asr-wgpu"),
-                    // `BUFFER_BINDING_ARRAY` is what lets one batched dispatch
-                    // reach every slot's own buffer (`Xs[wgid.z]`) instead of
-                    // packing the slots into one allocation and re-deriving a
-                    // stride in every kernel -- see `shaders::gemv_batch_slots`.
-                    required_features: features
-                        & (wgpu::Features::TIMESTAMP_QUERY
-                            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-                            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-                            | wgpu::Features::SUBGROUP
-                            | wgpu::Features::BUFFER_BINDING_ARRAY
-                            | wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY
-                            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
-                            | wgpu::Features::SHADER_F16
-                            | wgpu::Features::PIPELINE_CACHE),
-                    required_limits: limits.clone(),
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok((device, queue)) => {
-                    opened = Some((info, features, limits, device, queue));
-                    break;
-                }
-                Err(e) => {
-                    if candidates.len() > 1 {
-                        eprintln!(
-                            "qwen3-asr: skip {} ({:?}, {:?}): {e:#}",
-                            info.name, info.backend, info.device_type
-                        );
+        let mut visible: Vec<String> = Vec::new();
+
+        match &selector {
+            // `Auto` and a name search walk tier by tier: a tier whose devices
+            // do not open (or do not match the name) must not hide a usable
+            // device in the tier below.  Within a tier, `Auto` tries every real
+            // GPU, discrete first; a name takes its best match.
+            DeviceSelector::Auto | DeviceSelector::Name(_) => {
+                let by_name = matches!(&selector, DeviceSelector::Name(_));
+                for tier in &plan {
+                    let t_probe = std::time::Instant::now();
+                    let probe = probe_tier(tier);
+                    probe_time += t_probe.elapsed();
+                    push_names(&mut visible, &probe.adapters);
+                    let mut hits: Vec<&wgpu::Adapter> = probe
+                        .adapters
+                        .iter()
+                        .filter(|a| {
+                            if by_name {
+                                selector.matches(&a.get_info())
+                            } else {
+                                is_real_gpu(a.get_info().device_type)
+                            }
+                        })
+                        .collect();
+                    if hits.is_empty() {
+                        continue;
                     }
-                    skipped = Some(e.into());
+                    hits.sort_by_key(|a| rank(&a.get_info()));
+                    let candidates: Vec<&wgpu::Adapter> = if by_name {
+                        vec![hits[0]]
+                    } else {
+                        hits
+                    };
+                    let t_open = std::time::Instant::now();
+                    try_open_adapters(
+                        &candidates,
+                        !by_name || candidates.len() > 1,
+                        &mut opened,
+                        &mut skipped,
+                    )
+                    .await;
+                    open_time += t_open.elapsed();
+                    if opened.is_some() {
+                        break;
+                    }
+                    if by_name {
+                        // A named adapter is pinned to its best match: an open
+                        // failure is the answer, not a reason to try a lower tier.
+                        break;
+                    }
                 }
             }
+            DeviceSelector::Index(_) | DeviceSelector::Runtime { .. } => {
+                let t_probe = std::time::Instant::now();
+                let probe = probe_plan(&plan);
+                probe_time = t_probe.elapsed();
+                if probe.adapters.is_empty() {
+                    bail!(
+                        "no wgpu adapters found (selector {selector:?}, probed {}); try listing them first",
+                        plan_label(&plan)
+                    );
+                }
+                let candidates = select_candidates(&selector, &probe.adapters)?;
+                let t_open = std::time::Instant::now();
+                try_open_adapters(
+                    &candidates,
+                    candidates.len() > 1,
+                    &mut opened,
+                    &mut skipped,
+                )
+                .await;
+                open_time = t_open.elapsed();
+            }
+            DeviceSelector::Cpu => unreachable!("rejected above"),
         }
-        crate::load_trace::note("gpu: request_device", t);
-        let Some((info, _adapter_features, limits, device, queue)) = opened else {
-            return Err(skipped.context("request_device")?);
+        crate::load_trace::note_dur("gpu: instance + enumerate", probe_time);
+        crate::load_trace::note_dur("gpu: request_device", open_time);
+
+        let Some((info, limits, device, queue)) = opened else {
+            if let Some(e) = skipped {
+                return Err(e.context("request_device"));
+            }
+            if visible.is_empty() {
+                bail!(
+                    "no wgpu adapters found (selector {selector:?}, probed {}); try listing them first",
+                    plan_label(&plan)
+                );
+            }
+            let hint = if matches!(&selector, DeviceSelector::Auto) {
+                String::new()
+            } else {
+                format!(" matching {selector:?}")
+            };
+            bail!("no adapter{hint} (visible: {})", visible.join(", "));
         };
 
         device.on_uncaptured_error(std::sync::Arc::new(|e| {
