@@ -857,20 +857,46 @@ pub trait BatchEvents {
 
 impl BatchEvents for () {}
 
-/// One item that made it past mel, encoder and prompt building: its index in
-/// the input, its audio, its encoder output and its resolved options.
+/// One item that made it past mel extraction and the encoder.
 struct Work {
     orig: usize,
     embeds: Vec<f32>,
     lang: Option<String>,
 }
 
+/// A runnable prompt keeps its own encoder output and per-item options.
+/// Both mel extraction and prompt building can skip inputs: `work.orig` is
+/// an index into the original specs/outcomes, never into the compact work list.
+struct DecodeJob<'a> {
+    work: &'a Work,
+    options: TranscribeOptions,
+}
+
 /// Rows of the decode stage, dense over the items that are still runnable.
 struct RunCtx<'a> {
     plans: &'a [(usize, Vec<u8>)],
-    orig: &'a [usize],
-    max_news: &'a [usize],
-    options: &'a [TranscribeOptions],
+    jobs: &'a [DecodeJob<'a>],
+}
+
+impl RunCtx<'_> {
+    /// Shared by overlength prompts, width one and retries that narrow to one.
+    fn decode_sequential(
+        &self,
+        indices: &[usize],
+        ev: &mut dyn BatchEvents,
+        items: &mut Outcomes,
+        mut decode: impl FnMut(&Work, &TranscribeOptions) -> crate::Result<TranscribeResult>,
+    ) {
+        for &i in indices {
+            let job = &self.jobs[i];
+            let result = if ev.should_stop() {
+                Err(crate::AsrError::Cancelled)
+            } else {
+                decode(job.work, &job.options)
+            };
+            items.done(job.work.orig, result, ev);
+        }
+    }
 }
 
 /// How one slot batch ended.
@@ -1992,8 +2018,7 @@ impl Inner {
         // Prompt rows for every segment, once: admission below only picks the
         // next one.  A segment whose prompt cannot be built fails alone.
         let mut plans: Vec<(usize, Vec<u8>)> = Vec::with_capacity(work.len());
-        let mut run_orig: Vec<usize> = Vec::with_capacity(work.len());
-        let mut run_options: Vec<TranscribeOptions> = Vec::with_capacity(work.len());
+        let mut jobs = Vec::with_capacity(work.len());
         for w in work {
             let nat = w.embeds.len() / hs;
             let built = prompt::build_prompt(
@@ -2030,8 +2055,10 @@ impl Inner {
             match row {
                 Ok(()) => {
                     plans.push((input_ids.len(), hidden));
-                    run_orig.push(w.orig);
-                    run_options.push(item_options(opts, &specs[w.orig], w.lang.clone()));
+                    jobs.push(DecodeJob {
+                        work: w,
+                        options: item_options(opts, &specs[w.orig], w.lang.clone()),
+                    });
                 }
                 Err(e) => items.done(w.orig, Err(crate::AsrError::Inference(e)), ev),
             }
@@ -2039,14 +2066,16 @@ impl Inner {
         if plans.is_empty() {
             return;
         }
-        let max_news: Vec<usize> = run_options.iter().map(|o| o.max_new_tokens).collect();
+        let ctx = RunCtx { plans: &plans, jobs: &jobs };
 
         // A batched slot's attention is the decode kernel, which is bounded by
         // `BATCH_SEQ_CAP`; a segment whose prompt plus generation does not fit is
         // decoded by the shipped path instead of failing the whole set, and it is
         // charged to itself if that path fails too.
         let step = crate::decoder::KV_STEP;
-        let cap_of = |i: usize| (plans[i].0 + max_news[i] + 8).div_ceil(step) * step;
+        let cap_of = |i: usize| {
+            (plans[i].0 + jobs[i].options.max_new_tokens + 8).div_ceil(step) * step
+        };
         let (long, batchable): (Vec<usize>, Vec<usize>) =
             (0..plans.len()).partition(|&i| cap_of(i) > crate::decoder::BATCH_SEQ_CAP);
         if std::env::var("QASR_BATCH_DEBUG").is_ok() {
@@ -2060,23 +2089,10 @@ impl Inner {
         }
         if !long.is_empty() {
             let t0 = std::time::Instant::now();
-            for &i in &long {
-                let r = if ev.should_stop() {
-                    Err(crate::AsrError::Cancelled)
-                } else {
-                    self.decode_one(&work[run_orig[i]], &run_options[i])
-                };
-                items.done(run_orig[i], r, ev);
-            }
+            ctx.decode_sequential(&long, ev, items, |w, opts| self.decode_one(w, opts));
             t.decode += t0.elapsed();
         }
 
-        let ctx = RunCtx {
-            plans: &plans,
-            orig: &run_orig,
-            max_news: &max_news,
-            options: &run_options,
-        };
         let mut pending = batchable;
         let mut width = batch.max(1);
         while !pending.is_empty() {
@@ -2085,14 +2101,7 @@ impl Inner {
             // with, so the shipped single-sequence path is the right one (and the
             // same arithmetic) -- and it charges each failure to its own item.
             if width < 2 {
-                for &i in &pending {
-                    let r = if ev.should_stop() {
-                        Err(crate::AsrError::Cancelled)
-                    } else {
-                        self.decode_one(&work[ctx.orig[i]], &ctx.options[i])
-                    };
-                    items.done(ctx.orig[i], r, ev);
-                }
+                ctx.decode_sequential(&pending, ev, items, |w, opts| self.decode_one(w, opts));
                 t.decode += t0.elapsed();
                 break;
             }
@@ -2102,7 +2111,7 @@ impl Inner {
                 Attempt::All => pending.clear(),
                 Attempt::Stopped => {
                     for &i in &pending {
-                        items.done(ctx.orig[i], Err(crate::AsrError::Cancelled), ev);
+                        items.done(ctx.jobs[i].work.orig, Err(crate::AsrError::Cancelled), ev);
                     }
                     pending.clear();
                 }
@@ -2112,7 +2121,7 @@ impl Inner {
                     // Width 1 is the per-item path above, so this terminates.
                     eprintln!("[batch] width {width} failed ({e:#}); retrying narrower");
                     width = (width / 2).max(1);
-                    pending.retain(|&i| !items.is_done(ctx.orig[i]));
+                    pending.retain(|&i| !items.is_done(ctx.jobs[i].work.orig));
                 }
             }
         }
@@ -2147,7 +2156,8 @@ impl Inner {
         let cap = run
             .iter()
             .map(|&i| {
-                (ctx.plans[i].0 + ctx.max_news[i] + 8).div_ceil(crate::decoder::KV_STEP)
+                (ctx.plans[i].0 + ctx.jobs[i].options.max_new_tokens + 8)
+                    .div_ceil(crate::decoder::KV_STEP)
                     * crate::decoder::KV_STEP
             })
             .max()
@@ -2252,7 +2262,7 @@ impl Inner {
                     if eos.contains(&tok) {
                         stop[seg] = StopReason::Eos;
                         active[s] = None;
-                    } else if gen[seg].len() >= ctx.max_news[seg] {
+                    } else if gen[seg].len() >= ctx.jobs[seg].options.max_new_tokens {
                         stop[seg] = StopReason::MaxTokens;
                         active[s] = None;
                     } else {
@@ -2262,7 +2272,7 @@ impl Inner {
                     if active[s].is_none() {
                         let r = prompt::decode_result(&self.tokenizer, &gen[seg], stop[seg])
                             .map_err(|e| crate::AsrError::Inference(anyhow::anyhow!("{e:#}")));
-                        items.done(ctx.orig[seg], r, ev);
+                        items.done(ctx.jobs[seg].work.orig, r, ev);
                         if let Err(e) =
                             fill(&mut slots, &mut active, &mut frontier, &mut gen, &mut stop, t)
                         {
@@ -2993,6 +3003,38 @@ mod outcomes_tests {
         assert!(out[2].result.is_ok(), "a failure in the middle must not cost c");
         assert_eq!(out[1].audio, std::path::PathBuf::from("b.wav"));
         assert_eq!(rec.seen, vec![(0, true), (1, false), (2, true)]);
+    }
+
+    #[test]
+    fn sequential_decode_keeps_sparse_inputs_and_options_together() {
+        // Input 0 failed to load; 2 made it through the encoder but not the prompt.
+        let specs = [spec("bad.wav"), spec("a.wav"), spec("bad-prompt.wav"), spec("b.wav")];
+        let mut items = Outcomes::new(&specs);
+        let mut rec = Recorder::default();
+        items.done(0, Err(not_decoded()), &mut rec);
+        items.done(2, Err(not_decoded()), &mut rec);
+        let work = [1, 2, 3].map(|orig| Work {
+            orig,
+            embeds: vec![orig as f32],
+            lang: None,
+        });
+        let jobs = [0, 2].map(|i| DecodeJob {
+            work: &work[i],
+            options: TranscribeOptions::default().with_max_new_tokens(10 + work[i].orig),
+        });
+        let plans = [(1, vec![]), (1, vec![])];
+        let ctx = RunCtx { plans: &plans, jobs: &jobs };
+
+        // Retry a subset in a different order from the original manifest.
+        ctx.decode_sequential(&[1, 0], &mut rec, &mut items, |w, opts| {
+            let mut result = ok_result()?;
+            result.text = format!("{}:{}", w.embeds[0], opts.max_new_tokens);
+            Ok(result)
+        });
+        let out = items.finish(&mut rec);
+        assert_eq!(rec.seen, [(0, false), (2, false), (3, true), (1, true)]);
+        assert_eq!(out[1].result.as_ref().unwrap().text, "1:11");
+        assert_eq!(out[3].result.as_ref().unwrap().text, "3:13");
     }
 
     #[test]
