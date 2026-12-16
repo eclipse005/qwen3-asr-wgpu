@@ -64,6 +64,7 @@ pub mod mrope;
 pub mod prompt;
 pub mod quant;
 mod quant_gpu;
+mod decode_profile;
 mod qwen_tokenizer;
 pub mod shaders;
 pub mod weights;

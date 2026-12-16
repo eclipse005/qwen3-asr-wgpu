@@ -303,6 +303,14 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "give either --manifest or --wav, not both"
     );
     let list_mode = manifest.is_some() || wavs.len() > 1;
+    if std::env::var_os("QASR_PROFILE_DECODE").is_some_and(|v| v == "1") {
+        let special = ["--stream", "--tokens", "--session", "--compare-enc", "--diag-enc",
+            "--dump-states", "--mel", "--embeds", "--cpu-dec"];
+        anyhow::ensure!(
+            !list_mode && !special.iter().any(|f| flag(&args, f)),
+            "QASR_PROFILE_DECODE requires one ordinary --wav run on a GPU"
+        );
+    }
     let wav = wavs
         .first()
         .cloned()

@@ -9,6 +9,7 @@ use crate::audio_encoder::CpuAudioEncoder;
 use crate::audio_encoder_gpu::GpuAudioEncoder;
 use crate::backend::Backend;
 use crate::config::AsrConfig;
+use crate::decode_profile::{self, DecodeProfile};
 use crate::decoder::{TextConfig, WgpuTextDecoder};
 use crate::gpu::{DeviceSelector, Gpu};
 use crate::mel::{load_audio_wav, MelExtractor, HOP_LENGTH, MEL_SAMPLE_RATE, N_FFT};
@@ -2326,6 +2327,26 @@ impl Inner {
             None,
         )?;
         let seq_len = input_ids.len();
+        let mut profile = if decode_profile::requested() {
+            anyhow::ensure!(
+                pipelined_decode() && stream.is_none() && opts.dump_states.is_none(),
+                "QASR_PROFILE_DECODE requires the pipelined single-file decode, without streaming or a state dump"
+            );
+            for name in ["QASR_SKIP", "QASR_DUP", "QASR_SPEC_STUDY"] {
+                anyhow::ensure!(
+                    !std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+                    "QASR_PROFILE_DECODE cannot be used with {name}"
+                );
+            }
+            match &self.decoder {
+                TextBackend::Gpu(d) => Some(DecodeProfile::new(d.gpu(), seq_len, d.cfg.num_hidden_layers)?),
+                TextBackend::Cpu(_) => anyhow::bail!("QASR_PROFILE_DECODE requires a GPU decoder"),
+            }
+        } else {
+            None
+        };
+        let host_base = profile.as_ref().map(|_| self.decoder.host_ms());
+        let mut profiled_steps = 0;
         anyhow::ensure!(
             seq_len + max_new_tokens + 8 <= self.decoder.max_seq(),
             "seq {seq_len} + max_new {max_new_tokens} exceeds decoder max_seq {}",
@@ -2412,7 +2433,7 @@ impl Inner {
                     let mut steps = 0usize;
                     let mut done = false;
                     while steps + 1 < max_new_tokens {
-                        d.record_step()?;
+                        d.record_step_with_profile(profile.as_mut())?;
                         if steps > 0 {
                             let tok = d.take_token()?;
                             if eos.contains(&tok) {
@@ -2422,7 +2443,11 @@ impl Inner {
                             }
                             generated.push(tok as u32);
                         }
+                        let pos = d.pos;
                         d.submit_step()?;
+                        if let Some(p) = profile.as_mut() {
+                            p.submitted(pos);
+                        }
                         steps += 1;
                     }
                     // The last step is in flight and belongs to the transcript:
@@ -2440,6 +2465,7 @@ impl Inner {
                     if done {
                         stop_reason = StopReason::Eos;
                     }
+                    profiled_steps = steps;
                 } else {
                     for _ in 1..max_new_tokens {
                         let tok = d.step()?;
@@ -2471,6 +2497,14 @@ impl Inner {
             stop_reason = StopReason::Eos;
         }
         let t_decode = t3.elapsed();
+        if let (Some(profile), Some(base), TextBackend::Gpu(d)) = (profile, host_base, &self.decoder) {
+            // Map only after the last production token has finished. Do not
+            // add report/readback time to the decode or host-submit counters.
+            profile.report(
+                d.gpu(), d.uses_w8a8(), profiled_steps, t_decode.as_secs_f64() * 1000.0,
+                (d.host_submit_ms - base.0, d.host_read_ms - base.1),
+            )?;
+        }
         if let Some(dir) = opts.dump_states.as_deref() {
             let states = match &mut self.decoder {
                 TextBackend::Gpu(d) => d.take_decode_states()?,

@@ -1,3 +1,4 @@
+use crate::decode_profile::DecodeProfile;
 use crate::quant::{self, PackedMatrix};
 use crate::quant_gpu::{ActivationGroups, QuantGpu, SiluA8};
 use std::collections::HashMap;
@@ -1853,9 +1854,23 @@ impl WgpuTextDecoder {
         embed: bool,
         tail: bool,
     ) {
+        self.encode_step_slice_marked(enc, pos, lo, hi, embed, tail, |_, _| {});
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_step_slice_marked(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        pos: usize,
+        lo: usize,
+        hi: usize,
+        embed: bool,
+        tail: bool,
+        mark: impl FnMut(&mut wgpu::ComputePass<'_>, &'static str),
+    ) {
         {
             let mut cp = enc.begin_compute_pass(&Default::default());
-            self.encode_into(&mut cp, pos, lo, hi, embed, tail, &|_| true);
+            self.encode_into_marked(&mut cp, pos, lo, hi, embed, tail, &|_| true, mark);
         }
         if tail {
             enc.copy_buffer_to_buffer(&self.scratch.token, 0, &self.scratch.token_staging, 0, 4);
@@ -1900,6 +1915,21 @@ impl WgpuTextDecoder {
         tail: bool,
         want: &dyn Fn(LayerBlock) -> bool,
     ) {
+        self.encode_into_marked(cp, pos, lo, hi, embed, tail, want, |_, _| {});
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_into_marked(
+        &self,
+        cp: &mut wgpu::ComputePass<'_>,
+        pos: usize,
+        lo: usize,
+        hi: usize,
+        embed: bool,
+        tail: bool,
+        want: &dyn Fn(LayerBlock) -> bool,
+        mut mark: impl FnMut(&mut wgpu::ComputePass<'_>, &'static str),
+    ) {
         let cfg = &self.cfg;
         let cur_len = pos + 1;
         let gemv_grid = |rows: usize| (rows / gemv_rpw()) as u32;
@@ -1922,9 +1952,11 @@ impl WgpuTextDecoder {
             want_silu && want_dp && !k("silu") && !k("dp") && !d("silu")
         });
 
+        mark(cp, "start");
         if embed {
             self.encode_embed(cp);
         }
+        mark(cp, "embed");
 
         for l in &self.layers[lo..hi] {
             if want(LayerBlock::Qkv) && !k("qkv") {
@@ -1932,7 +1964,7 @@ impl WgpuTextDecoder {
                     cp.set_pipeline(&self.pipes.rms_norm);
                     cp.set_bind_group(0, &l.bg_rms1, &[]);
                     cp.dispatch_workgroups(1, 1, 1);
-                    self.run_w8a8(cp, l, 0);
+                    self.run_w8a8_marked(cp, l, 0, |cp| mark(cp, "qkv_norm_a8"));
                 } else {
                     cp.set_pipeline(&self.pipes.gemv_qkv_norm);
                     cp.set_bind_group(0, &l.bg_gemv_qkv_norm, &[]);
@@ -1943,6 +1975,8 @@ impl WgpuTextDecoder {
                 cp.dispatch_workgroups(norm_grid(cfg.fused_qkv_cols()), 1, 1);
             }
 
+            mark(cp, "qkv");
+
             if want(LayerBlock::Extract) && !k("extract") {
                 cp.set_pipeline(&self.pipes.extract);
                 cp.set_bind_group(0, &l.bg_extract, &[]);
@@ -1952,6 +1986,8 @@ impl WgpuTextDecoder {
                 cp.dispatch_workgroups(1, (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1);
             }
 
+            mark(cp, "kv_extract");
+
             if want(LayerBlock::Gqa) && !k("gqa") {
                 self.encode_gqa(cp, l, cur_len);
             }
@@ -1960,10 +1996,12 @@ impl WgpuTextDecoder {
                     self.encode_gqa(cp, l, cur_len);
                 }
 
+            mark(cp, "attention");
+
             let rpwr = gemv_rpwr_o_dp(cfg.hidden_size);
             if want(LayerBlock::O) && !k("o") {
                 if self.w8a8 {
-                    self.run_w8a8(cp, l, 1);
+                    self.run_w8a8_marked(cp, l, 1, |cp| mark(cp, "o_a8"));
                 } else {
                     if rpwr == 2 {
                     cp.set_pipeline(&self.pipes.gemv_o_rpwr2);
@@ -1979,12 +2017,14 @@ impl WgpuTextDecoder {
                 cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
             }
 
+            mark(cp, "o");
+
             if want(LayerBlock::Gu) && !k("gu") {
                 if self.w8a8 {
                     cp.set_pipeline(&self.pipes.rms_norm);
                     cp.set_bind_group(0, &l.bg_rms2, &[]);
                     cp.dispatch_workgroups(1, 1, 1);
-                    self.run_w8a8(cp, l, 2);
+                    self.run_w8a8_marked(cp, l, 2, |cp| mark(cp, "gate_norm_a8"));
                 } else {
                     cp.set_pipeline(&self.pipes.gemv_gu_norm);
                     cp.set_bind_group(0, &l.bg_gemv_gu_norm, &[]);
@@ -1994,6 +2034,8 @@ impl WgpuTextDecoder {
             if !self.w8a8 && want(LayerBlock::Gu) && d("gu") {
                 cp.dispatch_workgroups(norm_grid(2 * cfg.intermediate_size), 1, 1);
             }
+
+            mark(cp, "gate_up");
 
             if want_silu && !k("silu") && fused_silu.is_none() {
                 cp.set_pipeline(&self.pipes.silu);
@@ -2007,10 +2049,12 @@ impl WgpuTextDecoder {
             if want_dp && !k("dp") {
                 if let Some(silu) = fused_silu {
                     self.quant.as_ref().expect("W8A8 pipelines")
-                        .run_with_silu(cp, silu, &l.a8.as_ref().expect("W8A8 layer bindings")[3]);
+                        .run_with_silu(cp, silu, &l.a8.as_ref().expect("W8A8 layer bindings")[3],
+                            |cp| mark(cp, "activation"));
                 } else if self.w8a8 {
-                    self.run_w8a8(cp, l, 3);
+                    self.run_w8a8_marked(cp, l, 3, |cp| mark(cp, "activation"));
                 } else {
+                    mark(cp, "activation");
                     if rpwr == 2 {
                     cp.set_pipeline(&self.pipes.gemv_dp_rpwr2);
                     cp.set_bind_group(0, &l.bg_gemv_dp_rpwr2, &[]);
@@ -2024,6 +2068,7 @@ impl WgpuTextDecoder {
             if !self.w8a8 && want_dp && d("dp") {
                 cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
             }
+            mark(cp, "down");
         }
 
         if tail {
@@ -2034,11 +2079,13 @@ impl WgpuTextDecoder {
             self.encode_lm(cp, true);
         }
 
+        mark(cp, "vocab");
         if !k("argmax") {
         cp.set_pipeline(&self.pipes.argmax);
         cp.set_bind_group(0, &self.bg_argmax, &[]);
         cp.dispatch_workgroups(1, 1, 1);
         }
+        mark(cp, "argmax");
 
         }
     }
@@ -2169,11 +2216,21 @@ impl WgpuTextDecoder {
     /// of a 2586 ms decode; moving it across is the difference between hiding the
     /// record and hiding the record *and* its validation.
     pub fn record_step(&mut self) -> Result<()> {
+        self.record_step_with_profile(None)
+    }
+
+    pub(crate) fn record_step_with_profile(&mut self, profile: Option<&mut DecodeProfile>) -> Result<()> {
         anyhow::ensure!(self.pending.is_none(), "step already recorded");
         let pos = self.pos;
         let t_host = std::time::Instant::now();
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        self.encode_step(&mut enc, pos);
+        if let Some(profile) = profile.filter(|p| p.captures(pos)) {
+            profile.record(&mut enc, pos, |enc, mark| {
+                self.encode_step_slice_marked(enc, pos, 0, self.layers.len(), true, true, mark);
+            })?;
+        } else {
+            self.encode_step(&mut enc, pos);
+        }
         self.pending = Some(enc.finish());
         // Charged to `host submit` even though nothing is submitted yet: it is the
         // same host work `step()` charges there, and it has to stay in the line or
@@ -2439,6 +2496,21 @@ impl WgpuTextDecoder {
     fn run_w8a8(&self, cp: &mut wgpu::ComputePass<'_>, layer: &Layer, index: usize) {
         self.quant.as_ref().expect("W8A8 pipelines")
             .run(cp, &layer.a8.as_ref().expect("W8A8 layer bindings")[index]);
+    }
+
+    fn run_w8a8_marked(
+        &self,
+        cp: &mut wgpu::ComputePass<'_>,
+        layer: &Layer,
+        index: usize,
+        prepared: impl FnOnce(&mut wgpu::ComputePass<'_>),
+    ) {
+        self.quant.as_ref().expect("W8A8 pipelines")
+            .run_marked(cp, &layer.a8.as_ref().expect("W8A8 layer bindings")[index], prepared);
+    }
+
+    pub(crate) fn uses_w8a8(&self) -> bool {
+        self.w8a8
     }
 
     fn read_token(&self) -> Result<i32> {

@@ -217,9 +217,19 @@ impl QuantGpu {
     }
 
     pub(crate) fn run(&self, cp: &mut wgpu::ComputePass<'_>, b: &ActivationGroups) {
+        self.run_marked(cp, b, |_| {});
+    }
+
+    pub(crate) fn run_marked(
+        &self,
+        cp: &mut wgpu::ComputePass<'_>,
+        b: &ActivationGroups,
+        prepared: impl FnOnce(&mut wgpu::ComputePass<'_>),
+    ) {
         cp.set_pipeline(&self.prepare);
         cp.set_bind_group(0, &b.pack, &[]);
         cp.dispatch_workgroups(b.pack_grid.0, b.pack_grid.1, 1);
+        prepared(cp);
         self.project(cp, b);
     }
 
@@ -228,8 +238,10 @@ impl QuantGpu {
         cp: &mut wgpu::ComputePass<'_>,
         silu: &SiluA8,
         b: &ActivationGroups,
+        prepared: impl FnOnce(&mut wgpu::ComputePass<'_>),
     ) {
         self.run_silu(cp, silu);
+        prepared(cp);
         self.project(cp, b);
     }
 
