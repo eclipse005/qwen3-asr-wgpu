@@ -11,11 +11,6 @@ const SOURCE: &str = include_str!("quant_gpu.wgsl");
 // The shader stages one i32 per output in each K64 group. This covers all
 // decoder projections in 0.6B and 1.7B, including the 6144-wide down projection.
 const DECODE_K_GROUPS: usize = 96;
-// Depth >= 48 K64 groups gives the 16 K lanes at least three groups
-// apiece. Use N8 only for the narrow-output case, where there are fewer N
-// tiles to occupy the device; otherwise retain the coalesced N16 kernel.
-const DECODE_DEEP_K_MIN: usize = 48;
-const DECODE_DEEP_N: usize = 8;
 const DECODE_STORAGE: u32 = (DECODE_K_GROUPS * TILE * std::mem::size_of::<i32>()) as u32;
 
 // 16 x 8 invocations, four rows and four columns each. The shared tile
@@ -30,7 +25,6 @@ pub(crate) struct QuantGpu {
     prepare_silu: wgpu::ComputePipeline,
     dot: wgpu::ComputePipeline,
     dot_m1: Option<wgpu::ComputePipeline>,
-    dot_m1_deep: Option<wgpu::ComputePipeline>,
     dot_prefill: Option<wgpu::ComputePipeline>,
 }
 
@@ -64,11 +58,6 @@ impl QuantGpu {
             dot: gpu.pipeline("qwen.w8a8_dot", SOURCE, "product", None)?,
             dot_m1: (gpu.limits.max_compute_workgroup_storage_size >= DECODE_STORAGE)
                 .then(|| gpu.pipeline("qwen.w8a8_dot_m1", SOURCE, "product_m1", None))
-                .transpose()?,
-            dot_m1_deep: (gpu.limits.max_compute_workgroup_storage_size >= DECODE_STORAGE
-                && gpu.limits.max_compute_invocations_per_workgroup >= 128
-                && gpu.limits.max_compute_workgroup_size_y >= 16)
-                .then(|| gpu.pipeline("qwen.w8a8_dot_m1_deep", SOURCE, "product_m1_deep", None))
                 .transpose()?,
             dot_prefill: (gpu.limits.max_compute_workgroup_storage_size >= PREFILL_STORAGE
                 && gpu.limits.max_compute_invocations_per_workgroup >= 128
@@ -109,13 +98,6 @@ impl QuantGpu {
         let ng = k.div_ceil(GROUP);
         let nt = n.div_ceil(TILE);
         let cap = gpu.limits.max_compute_workgroups_per_dimension as usize;
-        let deep_nt = n.div_ceil(DECODE_DEEP_N);
-        let m1_deep = self.dot_m1_deep.as_ref().filter(|_| {
-            m == 1
-                && n <= k / 2
-                && (DECODE_DEEP_K_MIN..=DECODE_K_GROUPS).contains(&ng)
-                && deep_nt <= cap
-        });
         let m1 = self
             .dot_m1
             .as_ref()
@@ -126,9 +108,7 @@ impl QuantGpu {
             .dot_prefill
             .as_ref()
             .filter(|_| m >= PREFILL_M / 2 && n >= PREFILL_N);
-        let (dot, pg, weight_binding) = if let Some(dot) = m1_deep {
-            (dot, (deep_nt, 1), 2)
-        } else if let Some(dot) = m1 {
+        let (dot, pg, weight_binding) = if let Some(dot) = m1 {
             (dot, (nt, 1), 2)
         } else if let Some(dot) = prefill {
             (dot, (n.div_ceil(PREFILL_N), m.div_ceil(PREFILL_M)), 6)
@@ -306,7 +286,6 @@ mod tests {
         let q = QuantGpu::new(&g)?;
         let serial = QuantGpu {
             dot_m1: None,
-            dot_m1_deep: None,
             dot_prefill: None,
             ..q.clone()
         };
@@ -315,17 +294,6 @@ mod tests {
         // output tile. One extra K column must return to the original kernel.
         verify_projection(&g, &q, &serial, 34, 6144, &[1])?;
         verify_projection(&g, &q, &serial, 34, 6145, &[1])?;
-        let n16 = QuantGpu {
-            dot_m1_deep: None,
-            ..q.clone()
-        };
-        // Verify K boundary, partial N8/K64 tiles, and both production down
-        // shapes. Also compare the previous M=1 kernel directly when the
-        // capability-selected N8 kernel is available on this adapter.
-        verify_projection(&g, &q, &n16, 22, 3008, &[1])?;
-        verify_projection(&g, &q, &n16, 22, 3010, &[1])?;
-        verify_projection(&g, &q, &n16, 1024, 3072, &[1])?;
-        verify_projection(&g, &q, &n16, 2048, 6144, &[1])?;
         // Check both sides of the prefill threshold, tails in all three
         // dimensions, a long prompt and a full-width down projection.
         verify_projection(&g, &q, &serial, 66, 131, &[15, 16, 31, 32, 33, 1185])?;
@@ -334,10 +302,9 @@ mod tests {
             verify_silu_a8(&g, &q, k)?;
         }
         eprintln!(
-            "W8A8 real shader numeric comparison passed on {} (tiled prefill: {}; fused SiLU+A8: byte-identical; deep K decode: {})",
+            "W8A8 real shader numeric comparison passed on {} (tiled prefill: {}; fused SiLU+A8: byte-identical)",
             g.describe(),
-            q.dot_prefill.is_some(),
-            q.dot_m1_deep.is_some()
+            q.dot_prefill.is_some()
         );
         Ok(())
     }
