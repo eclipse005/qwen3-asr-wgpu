@@ -13,11 +13,18 @@ const SOURCE: &str = include_str!("quant_gpu.wgsl");
 const DECODE_K_GROUPS: usize = 96;
 const DECODE_STORAGE: u32 = (DECODE_K_GROUPS * TILE * std::mem::size_of::<i32>()) as u32;
 
+// 16 x 8 invocations, four rows and four columns each. The shared tile
+// stages (M + N) x K64 bytes and one FP32 scale per row/column.
+const PREFILL_M: usize = 32;
+const PREFILL_N: usize = 64;
+const PREFILL_STORAGE: u32 = ((PREFILL_M + PREFILL_N) * (GROUP + 4)) as u32;
+
 #[derive(Clone)]
 pub(crate) struct QuantGpu {
     prepare: wgpu::ComputePipeline,
     dot: wgpu::ComputePipeline,
     dot_m1: Option<wgpu::ComputePipeline>,
+    dot_prefill: Option<wgpu::ComputePipeline>,
 }
 
 #[repr(C)]
@@ -44,6 +51,11 @@ impl QuantGpu {
             dot: gpu.pipeline("qwen.w8a8_dot", SOURCE, "product", None)?,
             dot_m1: (gpu.limits.max_compute_workgroup_storage_size >= DECODE_STORAGE)
                 .then(|| gpu.pipeline("qwen.w8a8_dot_m1", SOURCE, "product_m1", None))
+                .transpose()?,
+            dot_prefill: (gpu.limits.max_compute_workgroup_storage_size >= PREFILL_STORAGE
+                && gpu.limits.max_compute_invocations_per_workgroup >= 128
+                && gpu.limits.max_compute_workgroup_size_x >= 16)
+                .then(|| gpu.pipeline("qwen.w8a8_prefill", SOURCE, "product_prefill", None))
                 .transpose()?,
         })
     }
@@ -83,10 +95,20 @@ impl QuantGpu {
             .dot_m1
             .as_ref()
             .filter(|_| m == 1 && ng <= DECODE_K_GROUPS && nt <= cap);
-        let (dot, pg) = match m1 {
-            Some(dot) => (dot, (nt, 1)),
-            None if m == 1 => (&self.dot, (nt.div_ceil(8), 1)),
-            None => (&self.dot, (nt, m.div_ceil(8))),
+        // A partial tiny tile does not amortize staging both operands. Keep
+        // the compact kernel for small inputs and devices with tighter limits.
+        let prefill = self
+            .dot_prefill
+            .as_ref()
+            .filter(|_| m >= PREFILL_M / 2 && n >= PREFILL_N);
+        let (dot, pg, weight_binding) = if let Some(dot) = m1 {
+            (dot, (nt, 1), 2)
+        } else if let Some(dot) = prefill {
+            (dot, (n.div_ceil(PREFILL_N), m.div_ceil(PREFILL_M)), 6)
+        } else if m == 1 {
+            (&self.dot, (nt.div_ceil(8), 1), 2)
+        } else {
+            (&self.dot, (nt, m.div_ceil(8)), 2)
         };
         let bytes = |a: usize, b: usize, c: usize| {
             (a as u64).saturating_mul(b as u64).saturating_mul(c as u64)
@@ -140,7 +162,7 @@ impl QuantGpu {
             pack: make(&self.prepare, &[(0, x), (1, scratch), (5, &u)]),
             product: make(
                 dot,
-                &[(1, scratch), (2, w), (3, scales), (4, y), (5, &u)],
+                &[(1, scratch), (weight_binding, w), (3, scales), (4, y), (5, &u)],
             ),
             product_pipeline: dot.clone(),
             pack_grid: (ng as u32, m as u32),
@@ -192,6 +214,7 @@ mod tests {
         let q = QuantGpu::new(&g)?;
         let serial = QuantGpu {
             dot_m1: None,
+            dot_prefill: None,
             ..q.clone()
         };
         verify_projection(&g, &q, &serial, 30, 131, &[1, 3, 19])?;
@@ -199,9 +222,14 @@ mod tests {
         // output tile. One extra K column must return to the original kernel.
         verify_projection(&g, &q, &serial, 34, 6144, &[1])?;
         verify_projection(&g, &q, &serial, 34, 6145, &[1])?;
+        // Check both sides of the prefill threshold, tails in all three
+        // dimensions, a long prompt and a full-width down projection.
+        verify_projection(&g, &q, &serial, 66, 131, &[15, 16, 31, 32, 33, 1185])?;
+        verify_projection(&g, &q, &serial, 128, 6144, &[35])?;
         eprintln!(
-            "W8A8 real shader numeric comparison passed on {}",
-            g.describe()
+            "W8A8 real shader numeric comparison passed on {} (tiled prefill: {})",
+            g.describe(),
+            q.dot_prefill.is_some()
         );
         Ok(())
     }
@@ -257,16 +285,14 @@ mod tests {
                     g.readback(&y, (2 * m * n) as u64)
                 };
                 let values = run(q)?;
-                if m == 1 {
-                    let baseline = run(serial)?;
-                    ensure!(
-                        values == baseline,
-                        "W8A8 {m}x{n}x{k} residual={residual}: parallel and serial differ"
-                    );
-                }
-                // Keep the CPU-vs-shader reference cases, and use the same-device
-                // exact comparison alone for the two large K bound cases.
-                if k > 131 {
+                let baseline = run(serial)?;
+                ensure!(
+                    values == baseline,
+                    "W8A8 {m}x{n}x{k} residual={residual}: optimized and baseline differ"
+                );
+                // Compare the larger stress cases only against the original
+                // GPU kernel, keeping the CPU reference small.
+                if k > 131 || m > 33 {
                     continue;
                 }
                 packed.project(&a, &mut expected, residual);

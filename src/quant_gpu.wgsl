@@ -121,3 +121,95 @@ fn product_m1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
     if (shape.residual != 0u) { acc += unpack2x16float(output[pos]); }
     output[pos] = pack2x16float(acc);
 }
+
+// Prefill: 32 rows x 64 output channels, with a 4 x 4 register tile per
+// invocation. Binding 6 is the SAME packed weight buffer as binding 2, viewed
+// as four adjacent channels; only one view is bound for each entry point.
+@group(0) @binding(6) var<storage, read> packed_w4: array<vec4<u32>>;
+
+// Each activation vector spans four rows. The 17th slot holds their scales
+// and gives successive rows a non-power-of-two stride. Weight vectors span
+// four output channels; a K64 group consists of 16 packed signed-byte quads.
+var<workgroup> block_a: array<vec4<u32>, 8 * 17>;
+var<workgroup> block_w: array<vec4<u32>, 16 * 16>;
+var<workgroup> block_scale: array<vec4<f32>, 16>;
+
+fn load_a4(base: vec4<u32>, offset: u32) -> vec4<u32> {
+    return vec4<u32>(a8[base.x + offset], a8[base.y + offset],
+                     a8[base.z + offset], a8[base.w + offset]);
+}
+
+fn dot4cols(a: u32, w: vec4<u32>) -> vec4<i32> {
+    return vec4<i32>(integer_dot(a, w.x), integer_dot(a, w.y),
+                     integer_dot(a, w.z), integer_dot(a, w.w));
+}
+
+fn write4(row: u32, col: u32, v: vec4<f32>) {
+    if (row >= shape.m || col >= shape.n) { return; }
+    let pos = (row * shape.n + col) / 2u;
+    var lo = v.xy;
+    if (shape.residual != 0u) { lo += unpack2x16float(output[pos]); }
+    output[pos] = pack2x16float(lo);
+    if (col + 2u < shape.n) {
+        var hi = v.zw;
+        if (shape.residual != 0u) { hi += unpack2x16float(output[pos + 1u]); }
+        output[pos + 1u] = pack2x16float(hi);
+    }
+}
+
+@compute @workgroup_size(16, 8)
+fn product_prefill(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) id: vec3<u32>) {
+    let row = wg.y * 32u + id.y * 4u;
+    let col = wg.x * 64u + id.x * 4u;
+    let ng = groups();
+    // Clamp only reads belonging to masked outputs. Every invocation must
+    // participate in both barriers, including the final partial M/N tile.
+    let rows = min(vec4<u32>(row) + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(shape.m - 1u));
+    let base = rows * (ng * 17u);
+    let tile = min(col / 16u, (shape.n - 1u) / 16u);
+    let lane = id.x % 4u;
+    let a = id.y * 17u;
+    var c0 = vec4<f32>(0.0);
+    var c1 = vec4<f32>(0.0);
+    var c2 = vec4<f32>(0.0);
+    var c3 = vec4<f32>(0.0);
+    for (var g = 0u; g < ng; g++) {
+        let w = tile * ng + g;
+        if (g > 0u) { workgroupBarrier(); }
+        block_a[a + id.x] = load_a4(base, g * 17u + 1u + id.x);
+        if (id.x == 0u) { block_a[a + 16u] = load_a4(base, g * 17u); }
+        let wi = w * 64u + id.y * 4u + lane;
+        block_w[id.y * 16u + id.x] = packed_w4[wi];
+        block_w[(id.y + 8u) * 16u + id.x] = packed_w4[wi + 32u];
+        if (id.y == 0u) {
+            let s = w * 16u + lane * 4u;
+            block_scale[id.x] = vec4<f32>(w_scale[s], w_scale[s + 1u], w_scale[s + 2u], w_scale[s + 3u]);
+        }
+        workgroupBarrier();
+
+        // Reuse each weight across all 32 rows and each activation across
+        // all 64 columns. Keep the K64 integer dots and ordered FP32 FMAs.
+        var d0 = vec4<i32>(0);
+        var d1 = vec4<i32>(0);
+        var d2 = vec4<i32>(0);
+        var d3 = vec4<i32>(0);
+        for (var j = 0u; j < 16u; j++) {
+            let x = block_a[a + j];
+            let v = block_w[j * 16u + id.x];
+            d0 += dot4cols(x.x, v);
+            d1 += dot4cols(x.y, v);
+            d2 += dot4cols(x.z, v);
+            d3 += dot4cols(x.w, v);
+        }
+        let sa = bitcast<vec4<f32>>(block_a[a + 16u]);
+        let sw = block_scale[id.x];
+        c0 = fma(vec4<f32>(d0), sa.x * sw, c0);
+        c1 = fma(vec4<f32>(d1), sa.y * sw, c1);
+        c2 = fma(vec4<f32>(d2), sa.z * sw, c2);
+        c3 = fma(vec4<f32>(d3), sa.w * sw, c3);
+    }
+    write4(row, col, c0);
+    write4(row + 1u, col, c1);
+    write4(row + 2u, col, c2);
+    write4(row + 3u, col, c3);
+}
