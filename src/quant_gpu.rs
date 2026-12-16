@@ -1,0 +1,230 @@
+//! Integer projections over the same checkpoint layout used on the host.
+use anyhow::{ensure, Result};
+use bytemuck::{Pod, Zeroable};
+
+use crate::{
+    gpu::Gpu,
+    quant::{GROUP, TILE},
+};
+
+const SOURCE: &str = include_str!("quant_gpu.wgsl");
+
+#[derive(Clone)]
+pub(crate) struct QuantGpu {
+    prepare: wgpu::ComputePipeline,
+    dot: wgpu::ComputePipeline,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Shape {
+    m: u32,
+    n: u32,
+    k: u32,
+    residual: u32,
+}
+
+pub(crate) struct ActivationGroups {
+    pack: wgpu::BindGroup,
+    product: wgpu::BindGroup,
+    pack_grid: (u32, u32),
+    product_grid: (u32, u32),
+}
+
+impl QuantGpu {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
+        Ok(Self {
+            prepare: gpu.pipeline("qwen.prepare_a8", SOURCE, "prepare", None)?,
+            dot: gpu.pipeline("qwen.w8a8_dot", SOURCE, "product", None)?,
+        })
+    }
+
+    pub(crate) fn workspace(gpu: &Gpu, m: usize, k: usize) -> Result<wgpu::Buffer> {
+        let bytes = (m as u64)
+            .checked_mul(k.div_ceil(GROUP) as u64)
+            .and_then(|groups| groups.checked_mul(68))
+            .unwrap_or(u64::MAX);
+        ensure!(
+            bytes != 0
+                && bytes <= gpu.limits.max_storage_buffer_binding_size
+                && bytes <= gpu.limits.max_buffer_size,
+            "W8A8 activation workspace exceeds the device storage binding limit ({bytes} bytes)"
+        );
+        Ok(gpu.storage("qwen.a8_groups", bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind(
+        &self,
+        gpu: &Gpu,
+        scratch: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        w: &wgpu::Buffer,
+        scales: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        residual: bool,
+    ) -> Result<ActivationGroups> {
+        let ng = k.div_ceil(GROUP);
+        let nt = n.div_ceil(TILE);
+        let pg = if m == 1 {
+            (nt.div_ceil(8), 1)
+        } else {
+            (nt, m.div_ceil(8))
+        };
+        let cap = gpu.limits.max_compute_workgroups_per_dimension as usize;
+        let bytes = |a: usize, b: usize, c: usize| {
+            (a as u64).saturating_mul(b as u64).saturating_mul(c as u64)
+        };
+        ensure!(
+            m > 0
+                && n > 0
+                && k > 0
+                && n % 2 == 0
+                && m <= cap
+                && ng <= cap
+                && pg.0 <= cap
+                && pg.1 <= cap
+                && n <= u32::MAX as usize
+                && k <= u32::MAX as usize,
+            "unsupported W8A8 dispatch shape {m}x{n}x{k}"
+        );
+        ensure!(
+            bytes(m, ng, 68) <= scratch.size()
+                && bytes(m, k, 2).div_ceil(4) * 4 <= x.size()
+                && bytes(nt, ng, TILE * GROUP) == w.size()
+                && bytes(nt, ng, TILE * 4) == scales.size()
+                && bytes(m, n, 2) <= y.size(),
+            "W8A8 dispatch buffer/shape mismatch {m}x{n}x{k}"
+        );
+        let u = gpu.uniform("qwen.w8a8_shape", 16);
+        gpu.upload(
+            &u,
+            bytemuck::bytes_of(&Shape {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                residual: u32::from(residual),
+            }),
+        );
+        let make = |pipe: &wgpu::ComputePipeline, entries: &[(u32, &wgpu::Buffer)]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(i, b)| wgpu::BindGroupEntry {
+                    binding: *i,
+                    resource: b.as_entire_binding(),
+                })
+                .collect();
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("qwen.w8a8"),
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &entries,
+            })
+        };
+        Ok(ActivationGroups {
+            pack: make(&self.prepare, &[(0, x), (1, scratch), (5, &u)]),
+            product: make(
+                &self.dot,
+                &[(1, scratch), (2, w), (3, scales), (4, y), (5, &u)],
+            ),
+            pack_grid: (ng as u32, m as u32),
+            product_grid: (pg.0 as u32, pg.1 as u32),
+        })
+    }
+
+    pub(crate) fn run(&self, cp: &mut wgpu::ComputePass<'_>, b: &ActivationGroups) {
+        cp.set_pipeline(&self.prepare);
+        cp.set_bind_group(0, &b.pack, &[]);
+        cp.dispatch_workgroups(b.pack_grid.0, b.pack_grid.1, 1);
+        cp.set_pipeline(&self.dot);
+        cp.set_bind_group(0, &b.product, &[]);
+        cp.dispatch_workgroups(b.product_grid.0, b.product_grid.1, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        quant::{PackedMatrix, PreparedA8},
+        weights::RawTensor,
+    };
+    use half::f16;
+    use safetensors::Dtype;
+
+    #[test]
+    fn software_or_hardware_vulkan_matches_cpu_integer_projection() -> Result<()> {
+        let devices = pollster::block_on(crate::gpu::list_devices());
+        if !devices.iter().any(|d| d.backend == wgpu::Backend::Vulkan) {
+            eprintln!("skipped: no Vulkan adapter");
+            return Ok(());
+        }
+        let g = pollster::block_on(Gpu::new_with(crate::DeviceSelector::parse("vulkan:0")?))?;
+        let q = QuantGpu::new(&g)?;
+        let (n, k) = (30, 131);
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 19 % 167) as f32 - 83.) / 400.)
+            .collect();
+        let rw = RawTensor {
+            dtype: Dtype::F32,
+            shape: vec![n, k],
+            data: w
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let packed = PackedMatrix::pack(&rw, n, k)?;
+        let w = g.storage("w8", packed.codes.len() as u64);
+        g.upload(&w, &packed.codes);
+        let s = g.storage("w8.scales", (packed.scales.len() * 4) as u64);
+        g.upload(&s, bytemuck::cast_slice(&packed.scales));
+        for m in [1, 3, 19] {
+            let input: Vec<_> = (0..m * k)
+                .map(|i| f16::from_f32(((i * 17 % 271) as f32 - 135.) / 200.))
+                .collect();
+            let a = PreparedA8::new(&input, m, k)?;
+            let mut raw: Vec<_> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
+            raw.resize(raw.len().div_ceil(4) * 4, 0);
+            let x = g.storage("f16 input", raw.len() as u64);
+            g.upload(&x, &raw);
+            let y = g.storage("f16 output", (2 * m * n) as u64);
+            let a8 = QuantGpu::workspace(&g, m, k)?;
+            for residual in [false, true] {
+                let mut expected = vec![f16::from_f32(0.125); m * n];
+                g.upload(
+                    &y,
+                    &expected
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                );
+                packed.project(&a, &mut expected, residual);
+                let plan = q.bind(&g, &a8, &x, &w, &s, &y, m, n, k, residual)?;
+                let mut e = g.device.create_command_encoder(&Default::default());
+                {
+                    let mut cp = e.begin_compute_pass(&Default::default());
+                    q.run(&mut cp, &plan);
+                }
+                g.queue.submit([e.finish()]);
+                let values = g.readback(&y, (2 * m * n) as u64)?;
+                let got = values
+                    .chunks_exact(2)
+                    .map(|v| f16::from_le_bytes(v.try_into().unwrap()));
+                for (i, (a, b)) in got.zip(&expected).enumerate() {
+                    ensure!(
+                        (a.to_f32() - b.to_f32()).abs() <= 0.0005,
+                        "W8A8 {m}x{n}x{k} {residual}: output {i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "W8A8 real shader numeric comparison passed on {}",
+            g.describe()
+        );
+        Ok(())
+    }
+}

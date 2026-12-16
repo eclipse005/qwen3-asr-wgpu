@@ -21,9 +21,20 @@
 * ⚡ CPU 回退
 * 📦 离线本地推理
 * 🎙️ Qwen3-ASR 0.6B / 1.7B
-* 🔢 INT8 量化支持
-* 📡 流式推理
-* 🧩 CLI + Rust 库
+* 🔢 W8A8 只量化解码器线性层的权重和运行时激活，声学塔和浮点词表不变。CPU 和 WGPU 共用一套权重，自动识别。旧逐行 INT8 权重不兼容。
+
+从 ModelScope 下载对应模型的 `Quant/` 目录：[0.6B](https://modelscope.cn/models/eclipse005/Qwen3-ASR-0.6B/resolve/master/Quant/README.md) · [1.7B](https://modelscope.cn/models/eclipse005/Qwen3-ASR-1.7B/resolve/master/Quant/README.md)。
+
+```bash
+modelscope download --model eclipse005/Qwen3-ASR-0.6B --include "Quant/*" --local_dir ./qwen06
+transcribe --model ./qwen06/Quant --wav ./audio.wav --device cpu
+```
+
+如需离线转换 Qwen 官方 Hugging Face BF16 快照，保留配置和全部权重分片即可。没有 `tokenizer.json` 时，打包器会用原始 `vocab.json`、`merges.txt`、`tokenizer_config.json` 生成，和可选的 HF 加载器使用同一套逻辑。
+
+```bash
+cargo run --release --bin pack_w8a8 -- ./Qwen3-ASR-0.6B-bf16 ./Qwen3-ASR-0.6B-W8A8
+```
 
 ### 安装
 
@@ -53,10 +64,12 @@ cargo build --release        # target/release/transcribe
 - [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)
 - [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)
 
-INT8 量化版权重与 fp16 加载方式完全相同（加载时自动识别，显存占用更低、解码更快）：
+W8A8 量化解码线性层的权重和激活，保留原始声学塔与浮点词表。CPU 和 WGPU 共用一套权重，自动识别。旧逐行 INT8 权重不兼容。
 
-- [eclipse005/Qwen3-ASR-0.6B-int8](https://modelscope.cn/models/eclipse005/Qwen3-ASR-0.6B-int8)（ModelScope）
-- [eclipse005/Qwen3-ASR-1.7B-int8](https://modelscope.cn/models/eclipse005/Qwen3-ASR-1.7B-int8)（ModelScope）
+```bash
+cargo run --release --bin pack_w8a8 -- ./Qwen3-ASR-0.6B-hf ./Qwen3-ASR-0.6B-W8A8
+transcribe --model ./Qwen3-ASR-0.6B-W8A8 --wav ./audio.wav --device vulkan
+```
 
 ### 快速上手
 

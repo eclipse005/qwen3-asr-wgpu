@@ -21,7 +21,7 @@ The goal is simple: run Qwen3-ASR **locally and natively** without Python or ven
 * ⚡ CPU fallback
 * 📦 Offline local inference
 * 🎙️ Qwen3-ASR 0.6B / 1.7B
-* 🔢 INT8 support
+* 🔢 W8A8 support
 * 📡 Streaming inference
 * 🧩 CLI + Rust library
 
@@ -53,10 +53,20 @@ Weights are **not** included in this repository. Download the `-hf` checkpoints 
 - [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)
 - [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)
 
-INT8 quantized checkpoints load exactly like the fp16 ones (auto-detected at load, with lower VRAM use and faster decoding):
+W8A8 packs only decoder linear weights and quantizes their activations at runtime. The acoustic tower and tied token table stay floating point. The same checkpoint is auto-detected on CPU and WGPU. Old row-wise INT8 checkpoints are incompatible.
 
-- [eclipse005/Qwen3-ASR-0.6B-int8](https://modelscope.cn/models/eclipse005/Qwen3-ASR-0.6B-int8) (ModelScope)
-- [eclipse005/Qwen3-ASR-1.7B-int8](https://modelscope.cn/models/eclipse005/Qwen3-ASR-1.7B-int8) (ModelScope)
+Download only the `Quant/` folder from ModelScope: [0.6B](https://modelscope.cn/models/eclipse005/Qwen3-ASR-0.6B/resolve/master/Quant/README.md) · [1.7B](https://modelscope.cn/models/eclipse005/Qwen3-ASR-1.7B/resolve/master/Quant/README.md).
+
+```bash
+modelscope download --model eclipse005/Qwen3-ASR-0.6B --include "Quant/*" --local_dir ./qwen06
+transcribe --model ./qwen06/Quant --wav ./audio.wav --device cpu
+```
+
+To repack an original Qwen Hugging Face BF16 snapshot offline, keep its config and all weight shards. If it has no `tokenizer.json`, the packer builds it from the original `vocab.json`, `merges.txt`, and `tokenizer_config.json` (the same builder used by the optional HF loader).
+
+```bash
+cargo run --release --bin pack_w8a8 -- ./Qwen3-ASR-0.6B-bf16 ./Qwen3-ASR-0.6B-W8A8
+```
 
 ### Quick Start
 

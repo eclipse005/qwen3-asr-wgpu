@@ -6,6 +6,7 @@ use half::f16;
 use rayon::prelude::*;
 
 use crate::decoder::{TextConfig, KV_INITIAL_CAP, KV_STEP};
+use crate::quant::{self, PackedMatrix, PreparedA8};
 use crate::weights::{self, RawTensor};
 
 struct Mat {
@@ -123,22 +124,60 @@ impl Mat {
     }
 }
 
+enum Linear {
+    Float(Mat),
+    W8A8(PackedMatrix),
+}
+
+impl Linear {
+    fn load(w: &HashMap<String, RawTensor>, name: &str, packed: bool, n: usize, k: usize) -> Result<Self> {
+        if packed {
+            Ok(Self::W8A8(PackedMatrix::load(w, name, n, k)?))
+        } else {
+            Ok(Self::Float(Mat::load(w, name)?))
+        }
+    }
+
+    /// Q/K/V and gate/up share one activation pack, with no float weight expansion.
+    fn run<const N: usize>(
+        x: &[f16],
+        rows: usize,
+        jobs: [(&Self, &mut [f16]); N],
+        residual: bool,
+    ) -> Result<()> {
+        let a8 = jobs.iter().find_map(|(m, _)| match m {
+            Self::W8A8(p) => Some(PreparedA8::new(x, rows, p.k)),
+            _ => None,
+        }).transpose()?;
+        for (m, out) in jobs {
+            match m {
+                Self::Float(f) if residual => f.batch_dot_acc(x, rows, out),
+                Self::Float(f) => f.batch_dot(x, rows, out),
+                Self::W8A8(p) => p.project(a8.as_ref().expect("W8A8 inputs were prepared"), out, residual),
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Layer {
     iln: Vec<f32>,
     pln: Vec<f32>,
     qn: Vec<f32>,
     kn: Vec<f32>,
-    q_proj: Mat,
-    k_proj: Mat,
-    v_proj: Mat,
-    o_proj: Mat,
-    gate: Mat,
-    up: Mat,
-    down: Mat,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
 
 impl Layer {
-    fn load(w: &HashMap<String, RawTensor>, prefix: &str) -> Result<Self> {
+    fn load(w: &HashMap<String, RawTensor>, prefix: &str, cfg: &TextConfig, packed: bool) -> Result<Self> {
+        let (h, q, k, i) = (cfg.hidden_size, cfg.q_dim(), cfg.kv_dim(), cfg.intermediate_size);
+        let linear = |name, n, k| Linear::load(w, &format!("{prefix}.{name}.weight"), packed, n, k);
         let vec_f32 = |n: &str| -> Result<Vec<f32>> {
             Ok(weights::get_vector(w, &format!("{prefix}.{n}"))?
                 .into_iter()
@@ -150,13 +189,13 @@ impl Layer {
             pln: vec_f32("post_attention_layernorm.weight")?,
             qn: vec_f32("self_attn.q_norm.weight")?,
             kn: vec_f32("self_attn.k_norm.weight")?,
-            q_proj: Mat::load(w, &format!("{prefix}.self_attn.q_proj.weight"))?,
-            k_proj: Mat::load(w, &format!("{prefix}.self_attn.k_proj.weight"))?,
-            v_proj: Mat::load(w, &format!("{prefix}.self_attn.v_proj.weight"))?,
-            o_proj: Mat::load(w, &format!("{prefix}.self_attn.o_proj.weight"))?,
-            gate: Mat::load(w, &format!("{prefix}.mlp.gate_proj.weight"))?,
-            up: Mat::load(w, &format!("{prefix}.mlp.up_proj.weight"))?,
-            down: Mat::load(w, &format!("{prefix}.mlp.down_proj.weight"))?,
+            q_proj: linear("self_attn.q_proj", q, h)?,
+            k_proj: linear("self_attn.k_proj", k, h)?,
+            v_proj: linear("self_attn.v_proj", k, h)?,
+            o_proj: linear("self_attn.o_proj", h, q)?,
+            gate: linear("mlp.gate_proj", i, h)?,
+            up: linear("mlp.up_proj", i, h)?,
+            down: linear("mlp.down_proj", h, i)?,
         })
     }
 }
@@ -169,6 +208,7 @@ pub struct CpuTextDecoder {
     vocab: usize,
     hs: usize,
     layers: Vec<Layer>,
+    packed: bool,
     norm_w: Vec<f32>,
     pub max_seq: usize,
     /// KV slots actually allocated: [`KV_INITIAL_CAP`] after load, grown on
@@ -200,13 +240,14 @@ impl CpuTextDecoder {
         rope_positions: usize,
     ) -> Result<Self> {
         let w = weights::load_tensors(model_dir)?;
+        let packed = quant::detect(&w, &cfg, prefix)?;
         let hs = cfg.hidden_size;
         let (embed, shape) = weights::get_f16(&w, &format!("{prefix}.embed_tokens.weight"))?;
         if shape.len() != 2 || shape[0] != cfg.vocab_size || shape[1] != hs {
             bail!("embed_tokens is {shape:?}, expected [{}, {}]", cfg.vocab_size, hs);
         }
         let layers = (0..cfg.num_hidden_layers)
-            .map(|i| Layer::load(&w, &format!("{prefix}.layers.{i}")))
+            .map(|i| Layer::load(&w, &format!("{prefix}.layers.{i}"), &cfg, packed))
             .collect::<Result<Vec<_>>>()?;
         let norm_w: Vec<f32> = weights::get_vector(&w, &format!("{prefix}.norm.weight"))?
             .into_iter()
@@ -220,6 +261,7 @@ impl CpuTextDecoder {
             hs,
             embed,
             layers,
+            packed,
             norm_w,
             max_seq,
             cap,
@@ -386,7 +428,7 @@ impl CpuTextDecoder {
         .for_each(|_| {});
     }
 
-    fn forward(&mut self, x: &mut [f16], q0: usize, rows: usize) {
+    fn forward(&mut self, x: &mut [f16], q0: usize, rows: usize) -> Result<()> {
         let hs = self.hs;
         let (nqh, nkvh, hd) = (self.cfg.num_attention_heads, self.cfg.num_key_value_heads, self.cfg.head_dim);
         let (q_dim, kv_dim) = (nqh * hd, nkvh * hd);
@@ -411,9 +453,8 @@ impl CpuTextDecoder {
             }
             timings[0] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
-            layer.q_proj.batch_dot(&normed, rows, &mut q);
-            layer.k_proj.batch_dot(&normed, rows, &mut k);
-            layer.v_proj.batch_dot(&normed, rows, &mut v);
+            Linear::run(&normed, rows, [(&layer.q_proj, &mut q), (&layer.k_proj, &mut k),
+                (&layer.v_proj, &mut v)], false)?;
             timings[1] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
 
@@ -450,7 +491,7 @@ impl CpuTextDecoder {
             timings[3] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
 
-            layer.o_proj.batch_dot_acc(&attn, rows, x);
+            Linear::run(&attn, rows, [(&layer.o_proj, x)], true)?;
             timings[1] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
 
@@ -459,8 +500,7 @@ impl CpuTextDecoder {
                 self.rms_norm_row(src, &layer.pln, dst);
             }
 
-            layer.gate.batch_dot(&norm2, rows, &mut gate);
-            layer.up.batch_dot(&norm2, rows, &mut up);
+            Linear::run(&norm2, rows, [(&layer.gate, &mut gate), (&layer.up, &mut up)], false)?;
             for (gr, ur) in gate.chunks_mut(inter).zip(up.chunks(inter)) {
                 for i in 0..inter {
                     let g = gr[i].to_f32();
@@ -468,13 +508,14 @@ impl CpuTextDecoder {
                     gr[i] = f16::from_f32(silu * ur[i].to_f32());
                 }
             }
-            layer.down.batch_dot_acc(&gate, rows, x);
+            Linear::run(&gate, rows, [(&layer.down, x)], true)?;
             timings[4] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
         }
         for (a, b) in self.profile.iter_mut().zip(timings) {
             *a += b;
         }
+        Ok(())
     }
 
     fn final_norm_logits(&self, x: &[f16]) -> Vec<f32> {
@@ -520,7 +561,7 @@ impl CpuTextDecoder {
             .map(|c| f16::from_le_bytes([c[0], c[1]]))
             .collect();
         let t0 = std::time::Instant::now();
-        self.forward(&mut x, kv_start, s);
+        self.forward(&mut x, kv_start, s)?;
         self.pos = kv_start + s;
         if std::env::var("QASR_CPU_PROFILE").is_ok() {
             let [norm, proj, rope, attn, mlp] = self.profile;
@@ -543,7 +584,7 @@ impl CpuTextDecoder {
         let mut x = vec![f16::from_f32(0.0); hs];
         self.embed_row(self.last_token, &mut x);
         let q0 = self.pos;
-        self.forward(&mut x, q0, 1);
+        self.forward(&mut x, q0, 1)?;
         self.pos += 1;
         let logits = self.final_norm_logits(&x);
         let tok = self.argmax(&logits);
@@ -555,12 +596,13 @@ impl CpuTextDecoder {
     /// just a shape sanity check used by the CLI.
     pub fn describe(&self) -> String {
         format!(
-            "cpu decoder: {} layers, hidden {}, {} heads ({} kv), max_seq {}, f16 weights",
+            "cpu decoder: {} layers, hidden {}, {} heads ({} kv), max_seq {}, {} weights",
             self.cfg.num_hidden_layers,
             self.hs,
             self.cfg.num_attention_heads,
             self.cfg.num_key_value_heads,
             self.max_seq,
+            if self.packed { "W8A8" } else { "float" },
         )
     }
 }

@@ -62,6 +62,9 @@ pub mod load_trace;
 pub mod mel;
 pub mod mrope;
 pub mod prompt;
+pub mod quant;
+mod quant_gpu;
+mod qwen_tokenizer;
 pub mod shaders;
 pub mod weights;
 

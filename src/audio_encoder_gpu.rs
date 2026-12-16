@@ -1040,10 +1040,10 @@ impl GpuAudioEncoder {
         // `GEMM_BN` and the conv/window geometry is built on those strides.
         let use_f16 = gpu.use_f16_kernel();
         let gemm = |transb: bool, beta: bool, bias: bool| {
-            shaders::prefill_gemm_cfg(transb, beta, bias, false, false, false, false, use_f16)
+            shaders::prefill_gemm_cfg(transb, beta, bias, false, false, false, use_f16)
         };
         let gemm64 = |transb: bool, beta: bool, bias: bool| {
-            shaders::prefill_gemm_cfg(transb, beta, bias, false, false, false, true, use_f16)
+            shaders::prefill_gemm_cfg(transb, beta, bias, false, false, true, use_f16)
         };
         let gemm_layout = gemm_layout(gpu, "enc_gemm", 3, &[2]);
         let gemm_bias_layout = gemm_bias_layout(gpu, "enc_gemm_bias", &[2]);

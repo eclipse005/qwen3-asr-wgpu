@@ -368,7 +368,7 @@ pub fn gemv_mode(
     mode: SubgroupMode,
     rows_per_wg: usize,
 ) -> String {
-    gemv_impl(n, k, accum, mode, rows_per_wg, 1, false)
+    gemv_impl(n, k, accum, mode, rows_per_wg, 1)
 }
 
 /// [`gemv`] with `rows_per_warp` rows per warp instead of one.
@@ -416,81 +416,7 @@ pub fn gemv_rpwr_mode(
     rows_per_wg: usize,
     rows_per_warp: usize,
 ) -> String {
-    gemv_impl(n, k, accum, mode, rows_per_wg, rows_per_warp, false)
-}
-
-/// [`gemv`] reading an **int8-resident** weight (the M3 layout): the same
-/// granule, lane map, unroll, accumulators, butterfly and epilogue as the f16
-/// kernel — `KG` is still `k/8`, a granule still covers 8 values — with the
-/// weight word now a `vec2<u32>` of 8 int8 and a per-row f32 scale bound
-/// alongside.  Per value the kernel computes `f16(q * scale[row])`: the two
-/// half-products are formed in f32 and rounded to f16 by `pack2x16float`
-/// (round-to-nearest-even, the same rounding the host dequant `half::from_f32`
-/// applies), then fed to the f32 fma.  So this kernel consumes exactly the
-/// values M2 materialized, in exactly the f16 kernel's order — the decode
-/// arithmetic is unchanged and only the bytes on the bus are half.
-///
-/// Layout: row `r`'s bytes start at word `r * KG` of `Wt` (each byte of a word
-/// is value `4*word + j`, LSB first — the file's own sequence, no repacking);
-/// `cols` being a multiple of 4 keeps rows word-aligned, and `k % 8 == 0` keeps
-/// the granule grid exact.
-pub fn gemv_w8(n: usize, k: usize, accum: bool, subgroup: bool, rows_per_wg: usize) -> String {
-    gemv_w8_mode(
-        n,
-        k,
-        accum,
-        if subgroup {
-            SubgroupMode::Warp32
-        } else {
-            SubgroupMode::None
-        },
-        rows_per_wg,
-    )
-}
-
-pub fn gemv_w8_mode(
-    n: usize,
-    k: usize,
-    accum: bool,
-    mode: SubgroupMode,
-    rows_per_wg: usize,
-) -> String {
-    gemv_impl(n, k, accum, mode, rows_per_wg, 1, true)
-}
-
-/// [`gemv_w8`] with `rows_per_warp` rows per warp — [`gemv_rpwr`]'s knob on the
-/// int8 kernel, bit-identical for the same reason the f16 one is.
-pub fn gemv_w8_rpwr(
-    n: usize,
-    k: usize,
-    accum: bool,
-    subgroup: bool,
-    rows_per_wg: usize,
-    rows_per_warp: usize,
-) -> String {
-    gemv_w8_rpwr_mode(
-        n,
-        k,
-        accum,
-        if subgroup {
-            SubgroupMode::Warp32
-        } else {
-            SubgroupMode::None
-        },
-        rows_per_wg,
-        rows_per_warp,
-    )
-}
-
-pub fn gemv_w8_rpwr_mode(
-    n: usize,
-    k: usize,
-    accum: bool,
-    mode: SubgroupMode,
-    rows_per_wg: usize,
-    rows_per_warp: usize,
-) -> String {
-    gemv_impl(n, k, accum, mode, rows_per_wg, rows_per_warp, true)
+    gemv_impl(n, k, accum, mode, rows_per_wg, rows_per_warp)
 }
 
 /// The shared GEMV tile body: the eight prefetch loads of one iteration come
@@ -498,8 +424,8 @@ pub fn gemv_w8_rpwr_mode(
 /// four fma lines — the same lines in both modes, so value `j` of a granule
 /// feeds accumulator `j/2` identically whichever form the weights came in.
 /// `xsrc` names the activation array (`X`, global, in `gemv`; the staged `xs`
-/// workgroup array in `gemv_norm`); `wbase`, `i`, `s` and `q8` are the caller's.
-fn gemv_tile_body(w8: bool, xsrc: &str) -> String {
+/// workgroup array in `gemv_norm`); `wbase` and `i` are the caller's.
+fn gemv_tile_body( xsrc: &str) -> String {
     let mut body = String::new();
     for t in 0..4 {
         let off = ["", " + 32u", " + 64u", " + 96u"][t];
@@ -509,21 +435,10 @@ fn gemv_tile_body(w8: bool, xsrc: &str) -> String {
     }
     for t in 0..4 {
         for wi in 0..4 {
-            if w8 {
-                // `wv.{comp}` holds values 4*wi..4*wi+3; the pair for `w{t}{wi}`
-                // is the first two of them, each `f16(q * s)` via pack2x16float
-                // (round-to-nearest-even — the host dequant's own rounding).
-                let (comp, sha, shb) =
-                    [("x", 24u32, 16u32), ("x", 8, 0), ("y", 24, 16), ("y", 8, 0)][wi];
-                body.push_str(&format!(
-                    "        let w{t}{wi} = unpack2x16float(pack2x16float(vec2<f32>(q8(wv{t}.{comp}, {sha}u) * s, q8(wv{t}.{comp}, {shb}u) * s)));\n"
-                ));
-            } else {
-                let comp = ["x", "y", "z", "w"][wi];
-                body.push_str(&format!(
-                    "        let w{t}{wi} = unpack2x16float(wv{t}.{comp});\n"
-                ));
-            }
+            let comp = ["x", "y", "z", "w"][wi];
+            body.push_str(&format!(
+                "        let w{t}{wi} = unpack2x16float(wv{t}.{comp});\n"
+            ));
             let xcomp = ["x", "y", "z", "w"][wi];
             body.push_str(&format!(
                 "        let x{t}{wi} = unpack2x16float(xv{t}.{xcomp});\n"
@@ -545,9 +460,7 @@ fn gemv_impl(
     accum: bool,
     mode: SubgroupMode,
     rows_per_wg: usize,
-    rows_per_warp: usize,
-    w8: bool,
-) -> String {
+    rows_per_warp: usize) -> String {
     assert_eq!(n % 8, 0, "gemv: rows must be a multiple of 8");
     let kg = k / 8;
     assert_eq!(kg % 32, 0, "gemv: k/8 must be a multiple of 32");
@@ -592,27 +505,12 @@ fn gemv_impl(
     let builtins = bfly.signature;
     let fn_tail = bfly.fn_tail;
     let bfly_args = bfly.args;
-    // The two weight forms share every structural constant — `KG` is `k/8`
-    // granules of 8 values in both, so the lane map, the unroll, the
-    // accumulators and the reduction tree are one shader; only the weight word
-    // (8 f16 in a vec4, 8 int8 in a vec2), the per-value unpack and the scale
-    // binding differ.
-    let (wty, sbind, q8fn, sload) = if w8 {
-        (
-            "vec2<u32>",
-            "@group(0) @binding(3) var<storage, read>       S:  array<f32>;\n",
-            "\n/// Byte `j` of `w` as a signed f32: shift it to the top of the word,\n/// bitcast, and let the arithmetic shift right do the sign extension.\nfn q8(w: u32, sh: u32) -> f32 {\n    return f32((bitcast<i32>(w << sh)) >> 24u);\n}\n",
-            "let s = S[row];\n    ",
-        )
-    } else {
-        ("vec4<u32>", "", "", "    ")
-    };
-    let body = gemv_tile_body(w8, "X");
+    let body = gemv_tile_body("X");
     format!(
-        "@group(0) @binding(0) var<storage, read>       Wt: array<{wty}>;
+        "@group(0) @binding(0) var<storage, read>       Wt: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read>       X:  array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> Y:  array<u32>;
-{sbind}const KG: u32 = {kg}u;
+const KG: u32 = {kg}u;
 const TILES: u32 = {tiles}u;
 const ACCUM: u32 = {accum_lit}u;
 const SUBGROUP: u32 = {subgroup_lit}u;
@@ -620,7 +518,7 @@ const THREADS: u32 = {threads}u;
 const RPW: u32 = {rpw}u;
 const RPWR: u32 = {rpwr}u;
 const ROWSW: u32 = {rowsw}u;
-{q8fn}{bfly_scratch}var<workgroup> rows_out: array<f32, {rowsn}>;
+{bfly_scratch}var<workgroup> rows_out: array<f32, {rowsn}>;
 
 /// 5-round xor butterfly over the 32 lanes of one warp -- the exact tree
 /// `__shfl_xor_sync(acc, [16,8,4,2,1])` produces.
@@ -651,7 +549,7 @@ fn gemv(@builtin(workgroup_id) wgid: vec3<u32>,
     let row = rbase + rr;
 
     let wbase = row * KG;
-    {sload}var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+        var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
     // Tiles unrolled x4 with prefetched loads: each warp keeps 4 (Wt, X) pairs
     // in flight to hide DRAM latency (rows == warps leaves the machine
     // underfilled on the small projections).  The fma chain still consumes
@@ -693,10 +591,6 @@ fn gemv(@builtin(workgroup_id) wgid: vec3<u32>,
         rowsn = rows_per_wg_tot,
         rpwr = rows_per_warp,
         threads = threads,
-        wty = wty,
-        sbind = sbind,
-        q8fn = q8fn,
-        sload = sload,
         body = body,
     )
 }
@@ -1115,45 +1009,7 @@ pub fn gemv_norm_mode(
     bs: usize,
     eps: f32,
 ) -> String {
-    gemv_norm_impl(n, k, accum, mode, last, bs, eps, false)
-}
-
-/// [`gemv_norm`] on the int8-resident weights — [`gemv_w8`]'s weight form with
-/// [`gemv_norm`]'s folded RMSNorm prologue, unchanged in every other respect.
-pub fn gemv_norm_w8(
-    n: usize,
-    k: usize,
-    accum: bool,
-    subgroup: bool,
-    last: usize,
-    bs: usize,
-    eps: f32,
-) -> String {
-    gemv_norm_w8_mode(
-        n,
-        k,
-        accum,
-        if subgroup {
-            SubgroupMode::Warp32
-        } else {
-            SubgroupMode::None
-        },
-        last,
-        bs,
-        eps,
-    )
-}
-
-pub fn gemv_norm_w8_mode(
-    n: usize,
-    k: usize,
-    accum: bool,
-    mode: SubgroupMode,
-    last: usize,
-    bs: usize,
-    eps: f32,
-) -> String {
-    gemv_norm_impl(n, k, accum, mode, last, bs, eps, true)
+    gemv_norm_impl(n, k, accum, mode, last, bs, eps)
 }
 
 fn gemv_norm_impl(
@@ -1163,9 +1019,7 @@ fn gemv_norm_impl(
     mode: SubgroupMode,
     last: usize,
     bs: usize,
-    eps: f32,
-    w8: bool,
-) -> String {
+    eps: f32) -> String {
     assert_eq!(n % 8, 0, "gemv_norm: rows must be a multiple of 8");
     let kg = k / 8;
     assert_eq!(kg % 32, 0, "gemv_norm: k/8 must be a multiple of 32");
@@ -1215,23 +1069,13 @@ fn gemv_norm_impl(
              \x20   }}\n"
         ));
     }
-    let (wty, sbind, q8fn, sload) = if w8 {
-        (
-            "vec2<u32>",
-            "@group(0) @binding(4) var<storage, read>       S:   array<f32>;\n",
-            "\n/// Byte `j` of `w` as a signed f32: shift it to the top of the word,\n/// bitcast, and let the arithmetic shift right do the sign extension.\nfn q8(w: u32, sh: u32) -> f32 {\n    return f32((bitcast<i32>(w << sh)) >> 24u);\n}\n",
-            "let s = S[row];\n    ",
-        )
-    } else {
-        ("vec4<u32>", "", "", "    ")
-    };
-    let body = gemv_tile_body(w8, "xs");
+    let body = gemv_tile_body( "xs");
     format!(
-        "@group(0) @binding(0) var<storage, read>       Wt:  array<{wty}>;
+        "@group(0) @binding(0) var<storage, read>       Wt:  array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read>       Xr:  array<u32>;
 @group(0) @binding(2) var<storage, read_write> Y:   array<u32>;
 @group(0) @binding(3) var<storage, read>       NW:  array<u32>;
-{sbind}
+
 const KG: u32 = {kg}u;
 const TILES: u32 = {tiles}u;
 const ACCUM: u32 = {accum_lit}u;
@@ -1241,7 +1085,7 @@ const LAST2: u32 = {last2}u;
 const BS: u32 = {bs}u;
 const EPS: f32 = {eps:?}f;
 
-{q8fn}{bfly_scratch}var<workgroup> rows_out: array<f32, 8>;
+{bfly_scratch}var<workgroup> rows_out: array<f32, 8>;
 var<workgroup> red: array<f32, 256>;
 /// The normalized row, f16-packed exactly as `rms_norm` would have written it.
 var<workgroup> xs: array<vec4<u32>, {kg}u>;
@@ -1284,7 +1128,7 @@ fn gemv(@builtin(workgroup_id) wgid: vec3<u32>,
     workgroupBarrier();
 
     let wbase = row * KG;
-    {sload}var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+        var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
     // Body identical to `gemv`; only the activation comes from `xs`.
     var i = lane;
     for (var g = 0u; g < TILES; g = g + 4u) {{
@@ -1324,10 +1168,6 @@ fn gemv(@builtin(workgroup_id) wgid: vec3<u32>,
         builtins = builtins,
         fn_tail = fn_tail,
         bfly_args = bfly_args,
-        wty = wty,
-        sbind = sbind,
-        q8fn = q8fn,
-        sload = sload,
         body = body,
     )
 }
@@ -3187,7 +3027,7 @@ fn argmax(@builtin(local_invocation_id) lid: vec3<u32>) {{
 /// `embed_lookup_single_i32_f16` — gather one embedding row using a token id that
 /// never left the GPU.
 pub fn embed_lookup_single() -> String {
-    "struct Cfg { slot: u32, d2: u32, _a: u32, _b: u32 };
+    "struct Cfg { slot: u32, d2: u32, first: u32, end: u32 };
 
 @group(0) @binding(0) var<storage, read>       Table: array<u32>;
 @group(0) @binding(1) var<storage, read>       Ids:   array<i32>;
@@ -3199,7 +3039,8 @@ const BS: u32 = 1024u;
 @compute @workgroup_size(1024)
 fn embed(@builtin(local_invocation_id) lid: vec3<u32>) {
     let id = u32(Ids[cfg.slot]);
-    let base = id * cfg.d2;
+    if (id < cfg.first || id >= cfg.end) { return; }
+    let base = (id - cfg.first) * cfg.d2;
     for (var w = lid.x; w < cfg.d2; w = w + BS) {
         Out[w] = Table[base + w];
     }
@@ -3240,8 +3081,7 @@ pub const PREFILL_GEMM_BN: usize = 16 * PREFILL_GEMM_TN;
 ///
 /// `beta=1` folds the residual add into the epilogue; `bias=1` adds the
 /// per-column `Bias` vector (binding 4); `causal_skip` / `causal_k` are the
-/// two attention tile skips; `w8` reads an int8-resident W operand with f32
-/// per-row scales (binding 4) and dequantizes to f16 exactly as the host does.
+/// two attention tile skips.
 ///
 /// The kernel's own `BM`/`BN`/`BK` constants and every caller's padding and
 /// dispatch grids must agree.  The 128×128 shape is exported as
@@ -3252,7 +3092,6 @@ pub fn prefill_gemm_cfg(
     bias: bool,
     causal_skip: bool,
     causal_k: bool,
-    w8: bool,
     tile64: bool,
     use_f16: bool,
 ) -> String {
@@ -3262,7 +3101,6 @@ pub fn prefill_gemm_cfg(
         bias,
         causal_skip,
         causal_k,
-        w8,
         tile64,
         use_f16,
     )
@@ -3270,52 +3108,42 @@ pub fn prefill_gemm_cfg(
 
 /// The shipped 128×128, f32-shared-tile form (backward-compatible entry point).
 pub fn prefill_gemm(transb: bool, beta: bool) -> String {
-    prefill_gemm_cfg(transb, beta, false, false, false, false, false, false)
-}
-
-/// [`prefill_gemm`] with an int8-resident W operand and per-row f32 scales.
-pub fn prefill_gemm_w8(beta: bool) -> String {
-    prefill_gemm_cfg(false, beta, false, false, false, true, false, false)
+    prefill_gemm_cfg(transb, beta, false, false, false, false, false)
 }
 
 /// [`prefill_gemm`] with the causal score-tile skip.
 pub fn prefill_gemm_causal() -> String {
-    prefill_gemm_cfg(false, false, false, true, false, false, false, false)
+    prefill_gemm_cfg(false, false, false, true, false, false, false)
 }
 
 /// [`prefill_gemm`] with the causal AV k bound.
 pub fn prefill_gemm_causal_av() -> String {
-    prefill_gemm_cfg(true, false, false, false, true, false, false, false)
+    prefill_gemm_cfg(true, false, false, false, true, false, false)
 }
 
 /// [`prefill_gemm`] plus a per-column bias (binding 4).
 pub fn prefill_gemm_bias(transb: bool, beta: bool) -> String {
-    prefill_gemm_cfg(transb, beta, true, false, false, false, false, false)
+    prefill_gemm_cfg(transb, beta, true, false, false, false, false)
 }
 
 /// 64×64 f32-shared-tile variant of [`prefill_gemm`].
 pub fn prefill_gemm_64(transb: bool, beta: bool, use_f16: bool) -> String {
-    prefill_gemm_cfg(transb, beta, false, false, false, false, true, use_f16)
-}
-
-/// 64×64 int8-weight variant of [`prefill_gemm_w8`].
-pub fn prefill_gemm_w8_64(beta: bool, use_f16: bool) -> String {
-    prefill_gemm_cfg(false, beta, false, false, false, true, true, use_f16)
+    prefill_gemm_cfg(transb, beta, false, false, false, true, use_f16)
 }
 
 /// 64×64 f16/f32-shared variant of [`prefill_gemm_causal`].
 pub fn prefill_gemm_causal_64(use_f16: bool) -> String {
-    prefill_gemm_cfg(false, false, false, true, false, false, true, use_f16)
+    prefill_gemm_cfg(false, false, false, true, false, true, use_f16)
 }
 
 /// 64×64 f16/f32-shared variant of [`prefill_gemm_causal_av`].
 pub fn prefill_gemm_causal_av_64(use_f16: bool) -> String {
-    prefill_gemm_cfg(true, false, false, false, true, false, true, use_f16)
+    prefill_gemm_cfg(true, false, false, false, true, true, use_f16)
 }
 
 /// 64×64 f16/f32-shared variant of [`prefill_gemm_bias`].
 pub fn prefill_gemm_bias_64(transb: bool, beta: bool, use_f16: bool) -> String {
-    prefill_gemm_cfg(transb, beta, true, false, false, false, true, use_f16)
+    prefill_gemm_cfg(transb, beta, true, false, false, true, use_f16)
 }
 
 // Keep the 128×128 constants above as the exported defaults; the 64×64 tile's
@@ -3350,7 +3178,6 @@ fn prefill_gemm_impl(
     bias: bool,
     causal_skip: bool,
     causal_k: bool,
-    w8: bool,
     tile64: bool,
     use_f16: bool,
 ) -> String {
@@ -3366,16 +3193,6 @@ fn prefill_gemm_impl(
     let (aq, bq) = (bm / 4, bn / 4);
     let cstep = bm * bk / 4 / 2;
     let f16_tile = v4 && use_f16;
-    if w8 {
-        assert!(
-            !transb && !bias && !causal_skip && !causal_k,
-            "prefill_gemm_w8 supports only the plain weight operand (the attention GEMMs stay f16)"
-        );
-        assert!(
-            v4,
-            "prefill_gemm_w8 requires the v4 chunk tile (QASR_GEMM_V4 != 0)"
-        );
-    }
     assert!(tm == 4 || tm == 8, "unsupported GEMM micro-tile M");
     assert!(tn == 4 || tn == 8, "unsupported GEMM micro-tile N");
     assert_eq!(
@@ -3405,9 +3222,6 @@ fn prefill_gemm_impl(
     );
     if bias {
         s.push_str("@group(0) @binding(4) var<storage, read> Bias: array<u32>;\n");
-    }
-    if w8 {
-        s.push_str("@group(0) @binding(4) var<storage, read> S8: array<f32>;\n");
     }
     s.push_str(&format!(
         "const BM: u32 = {bm}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;\n\
@@ -3453,27 +3267,6 @@ fn prefill_gemm_impl(
              }\n",
         );
     }
-    if w8 {
-        if f16_tile {
-            s.push_str(
-                "fn q8(w: u32, sh: u32) -> f32 {\n\
-                 \x20 return f32((bitcast<i32>(w << sh)) >> 24u);\n\
-                 }\n\
-                 fn wq_f16(w: u32, by: u32, sc: f32) -> f16 {\n\
-                 \x20 return f16(q8(w, 24u - 8u * by) * sc);\n\
-                 }\n",
-            );
-        } else {
-            s.push_str(
-                "fn q8(w: u32, sh: u32) -> f32 {\n\
-                 \x20 return f32((bitcast<i32>(w << sh)) >> 24u);\n\
-                 }\n\
-                 fn wq(w: u32, by: u32, sc: f32) -> f32 {\n\
-                 \x20 return unpack2x16float(pack2x16float(vec2<f32>(q8(w, 24u - 8u * by) * sc, 0.0))).x;\n\
-                 }\n",
-            );
-        }
-    }
 
     s.push_str(&format!(
         "@compute @workgroup_size(16, 16)\n\
@@ -3487,7 +3280,7 @@ fn prefill_gemm_impl(
          let cbase = wid.z * gd.bsc;\n\
          if (CAUSAL == 1u && n0 + gd.row0 > gd.q_off + m0 + BM - 1u) {{ return; }}\n\
          let klim = select(gd.k, min(gd.k, max(gd.q_off + m0 + BM, gd.row0) - gd.row0), CAUSAL_K == 1u);\n",
-        kkd = if w8 { 4 } else { 2 },
+        kkd = 2,
     ));
     if v4 {
         s.push_str(" let c0 = ty * 16u + tx;\n");
@@ -3499,13 +3292,6 @@ fn prefill_gemm_impl(
                  \x20 let cvodd = ((ck & 1u) == 1u);\n\
                  \x20 let bop = c0 % BQ;\n",
             );
-            if w8 {
-                s.push_str(
-                    " let brow = gd.row0 + n0 + 4u * bop;\n\
-                     \x20 let s0 = S8[brow]; let s1 = S8[brow + 1u]; let s2 = S8[brow + 2u]; let s3 = S8[brow + 3u];\n\
-                     \x20 let by = ck % 4u;\n",
-                );
-            }
         } else {
             s.push_str(
                 " let crg = c0 % AQ;\n let ck = c0 / AQ;\n\
@@ -3514,13 +3300,6 @@ fn prefill_gemm_impl(
                  \x20 let bog = ((bop >> 4u) << 3u) | (bop & 7u);\n\
                  \x20 let bos = (bop >> 3u) & 1u;\n",
             );
-            if w8 {
-                s.push_str(
-                    " let brow = gd.row0 + n0 + 8u * bog + 4u * bos;\n\
-                     \x20 let s0 = S8[brow]; let s1 = S8[brow + 1u]; let s2 = S8[brow + 2u]; let s3 = S8[brow + 3u];\n\
-                     \x20 let by = ck % 4u;\n",
-                );
-            }
         }
     }
 
@@ -3542,13 +3321,6 @@ fn prefill_gemm_impl(
             format!("halve_f16({word}, {odd})")
         } else {
             format!("halve({word}, {odd})")
-        }
-    };
-    let wq_call = |word: &str, e: usize| {
-        if f16_tile {
-            format!("wq_f16({word}, by, s{e})")
-        } else {
-            format!("wq({word}, by, s{e})")
         }
     };
     let a4_call = |suffix: &str, comps: &[String]| format!("A4[c0{suffix}] = {};\n", vec(comps));
@@ -3661,22 +3433,6 @@ fn prefill_gemm_impl(
                     t.push_str(&b4_call(suffix, &comps));
                     continue;
                 }
-                if w8 {
-                    let mut comps = Vec::new();
-                    for e in 0..4 {
-                        let word = if pf {
-                            format!("pfb{}", idx * 4 + e)
-                        } else {
-                            format!(
-                                "W[wb + (gd.row0 + n0 + {}) * kk + ({kx} + ck + {kadd}) / 4u]",
-                                b_rows(e)
-                            )
-                        };
-                        comps.push(wq_call(&word, e));
-                    }
-                    t.push_str(&b4_call(suffix, &comps));
-                    continue;
-                }
                 let mut comps = Vec::new();
                 for e in 0..4 {
                     let (word, odd) = if pf {
@@ -3786,15 +3542,7 @@ fn prefill_gemm_impl(
                             }
                         ));
                     }
-                } else if w8 {
-                    for e in 0..4 {
-                        t.push_str(&format!(
-                            "   pfb{} = W[wb + (gd.row0 + n0 + {}) * kk + ({kx} + ck + {hadd}u) / 4u];\n",
-                            idx * 4 + e,
-                            b_rows(e)
-                        ));
-                    }
-                } else {
+                }  else {
                     for e in 0..4 {
                         t.push_str(&format!(
                             "   pfb{} = W[wb + (gd.row0 + n0 + {}) * kk + ({kx} + ck + {hadd}u) / 2u];\n",
@@ -5221,19 +4969,12 @@ mod stage2_subgroup_tests {
             ("gemv_split", gemv_split_mode(64, 1024, mode, 2)),
             ("gemv", gemv_mode(64, 1024, true, mode, 8)),
             ("gemv_rpwr", gemv_rpwr_mode(64, 1024, true, mode, 8, 2)),
-            ("gemv_w8", gemv_w8_mode(64, 1024, true, mode, 8)),
-            (
-                "gemv_w8_rpwr",
-                gemv_w8_rpwr_mode(64, 1024, true, mode, 8, 2),
-            ),
+
             (
                 "gemv_norm",
                 gemv_norm_mode(64, 1024, true, mode, 1024, 1024, 1e-5),
             ),
-            (
-                "gemv_norm_w8",
-                gemv_norm_w8_mode(64, 1024, true, mode, 1024, 1024, 1e-5),
-            ),
+
             (
                 "gemv_batch_slots",
                 gemv_batch_slots_mode(64, 1024, 4, true, mode),
@@ -5267,22 +5008,13 @@ mod stage2_subgroup_tests {
             gemv_rpwr(64, 1024, true, true, 8, 2),
             gemv_rpwr_mode(64, 1024, true, SubgroupMode::Warp32, 8, 2)
         );
-        assert_eq!(
-            gemv_w8(64, 1024, true, true, 8),
-            gemv_w8_mode(64, 1024, true, SubgroupMode::Warp32, 8)
-        );
-        assert_eq!(
-            gemv_w8_rpwr(64, 1024, true, false, 8, 2),
-            gemv_w8_rpwr_mode(64, 1024, true, SubgroupMode::None, 8, 2)
-        );
+
+
         assert_eq!(
             gemv_norm(64, 1024, true, true, 1024, 1024, 1e-5),
             gemv_norm_mode(64, 1024, true, SubgroupMode::Warp32, 1024, 1024, 1e-5)
         );
-        assert_eq!(
-            gemv_norm_w8(64, 1024, true, false, 1024, 1024, 1e-5),
-            gemv_norm_w8_mode(64, 1024, true, SubgroupMode::None, 1024, 1024, 1e-5)
-        );
+
         assert_eq!(
             gemv_batch_slots(64, 1024, 4, true),
             gemv_batch_slots_mode(64, 1024, 4, true, SubgroupMode::None)
@@ -5397,18 +5129,13 @@ mod stage2_subgroup_tests {
             let label = |name: &str| format!("stage2_{i}_{name}");
             let jobs: Vec<(&str, String, &str)> = vec![
                 ("gemv", gemv_mode(64, 1024, true, *mode, 8), "gemv"),
-                ("gemv_w8", gemv_w8_mode(64, 1024, true, *mode, 8), "gemv"),
                 ("gemv_split", gemv_split_mode(64, 1024, *mode, 2), "gemv"),
                 (
                     "gemv_norm",
                     gemv_norm_mode(64, 1024, true, *mode, 1024, 1024, 1e-5),
                     "gemv",
                 ),
-                (
-                    "gemv_norm_w8",
-                    gemv_norm_w8_mode(64, 1024, true, *mode, 1024, 1024, 1e-5),
-                    "gemv",
-                ),
+
             ];
             for (name, src, entry) in jobs {
                 gpu.pipeline(&label(name), &src, entry, None)
@@ -5453,20 +5180,20 @@ mod stage3_gemm_tests {
     #[test]
     fn prefill_gemm_variants_are_wgsl_type_safe_and_gqa_aware() {
         let variants = [
-            ("plain", false, false, false, false, false, false),
-            ("beta", false, true, false, false, false, false),
-            ("transb", true, false, false, false, false, false),
-            ("causal", false, false, false, true, false, false),
-            ("causal_av", true, false, false, false, true, false),
-            ("bias", false, false, true, false, false, false),
-            ("beta_bias", false, true, true, false, false, false),
-            ("w8", false, false, false, false, false, true),
-            ("w8_beta", false, true, false, false, false, true),
+            ("plain", false, false, false, false, false),
+            ("beta", false, true, false, false, false),
+            ("transb", true, false, false, false, false),
+            ("causal", false, false, false, true, false),
+            ("causal_av", true, false, false, false, true),
+            ("bias", false, false, true, false, false),
+            ("beta_bias", false, true, true, false, false),
+
+
         ];
-        for (name, transb, beta, bias, causal, causal_k, w8) in variants {
+        for (name, transb, beta, bias, causal, causal_k) in variants {
             for (tile64, use_f16) in [(false, false), (true, false), (false, true), (true, true)] {
                 let src =
-                    prefill_gemm_cfg(transb, beta, bias, causal, causal_k, w8, tile64, use_f16);
+                    prefill_gemm_cfg(transb, beta, bias, causal, causal_k, tile64, use_f16);
                 let tag = format!(
                     "{name}/{}/{}",
                     if tile64 { "64" } else { "128" },
@@ -5528,27 +5255,24 @@ mod stage3_gemm_tests {
     fn prefill_gemm_legacy_builders_are_bitwise_128_f32() {
         assert_eq!(
             prefill_gemm(false, false),
-            prefill_gemm_cfg(false, false, false, false, false, false, false, false)
+            prefill_gemm_cfg(false, false, false, false, false, false, false)
         );
         assert_eq!(
             prefill_gemm(true, true),
-            prefill_gemm_cfg(true, true, false, false, false, false, false, false)
+            prefill_gemm_cfg(true, true, false, false, false, false, false)
         );
-        assert_eq!(
-            prefill_gemm_w8(true),
-            prefill_gemm_cfg(false, true, false, false, false, true, false, false)
-        );
+
         assert_eq!(
             prefill_gemm_causal(),
-            prefill_gemm_cfg(false, false, false, true, false, false, false, false)
+            prefill_gemm_cfg(false, false, false, true, false, false, false)
         );
         assert_eq!(
             prefill_gemm_causal_av(),
-            prefill_gemm_cfg(true, false, false, false, true, false, false, false)
+            prefill_gemm_cfg(true, false, false, false, true, false, false)
         );
         assert_eq!(
             prefill_gemm_bias(true, false),
-            prefill_gemm_cfg(true, false, true, false, false, false, false, false)
+            prefill_gemm_cfg(true, false, true, false, false, false, false)
         );
     }
 
@@ -5570,21 +5294,21 @@ mod stage3_gemm_tests {
     #[test]
     fn naga_validates_all_prefill_gemm_variants_including_f16() {
         let variants = [
-            ("plain", false, false, false, false, false, false),
-            ("beta", false, true, false, false, false, false),
-            ("transb", true, false, false, false, false, false),
-            ("causal", false, false, false, true, false, false),
-            ("causal_av", true, false, false, false, true, false),
-            ("bias", false, false, true, false, false, false),
-            ("beta_bias", false, true, true, false, false, false),
-            ("w8", false, false, false, false, false, true),
-            ("w8_beta", false, true, false, false, false, true),
+            ("plain", false, false, false, false, false),
+            ("beta", false, true, false, false, false),
+            ("transb", true, false, false, false, false),
+            ("causal", false, false, false, true, false),
+            ("causal_av", true, false, false, false, true),
+            ("bias", false, false, true, false, false),
+            ("beta_bias", false, true, true, false, false),
+
+
         ];
-        for (name, transb, beta, bias, causal, causal_k, w8) in variants {
+        for (name, transb, beta, bias, causal, causal_k) in variants {
             for tile64 in [false, true] {
                 for use_f16 in [false, true] {
                     let src = prefill_gemm_cfg(
-                        transb, beta, bias, causal, causal_k, w8, tile64, use_f16,
+                        transb, beta, bias, causal, causal_k, tile64, use_f16,
                     );
                     let label = format!(
                         "prefill_gemm/{name}/tile{}/{}",
@@ -5613,14 +5337,8 @@ mod stage3_gemm_tests {
                 &gemv_rpwr_mode(1024, 1024, false, mode, 4, 2),
                 &format!("gemv_rpwr/{mode:?}"),
             );
-            naga_validate(
-                &gemv_w8_mode(1024, 1024, false, mode, 4),
-                &format!("gemv_w8/{mode:?}"),
-            );
-            naga_validate(
-                &gemv_w8_rpwr_mode(1024, 1024, false, mode, 4, 2),
-                &format!("gemv_w8_rpwr/{mode:?}"),
-            );
+
+
             naga_validate(
                 &gemv_split_mode(1024, 1024, mode, 4),
                 &format!("gemv_split/{mode:?}"),
@@ -5629,10 +5347,7 @@ mod stage3_gemm_tests {
                 &gemv_norm_mode(1024, 1024, false, mode, 1024, 256, 1e-6),
                 &format!("gemv_norm/{mode:?}"),
             );
-            naga_validate(
-                &gemv_norm_w8_mode(1024, 1024, false, mode, 1024, 256, 1e-6),
-                &format!("gemv_norm_w8/{mode:?}"),
-            );
+
             naga_validate(
                 &gemv_batch_slots_mode(1024, 1024, 4, false, mode),
                 &format!("gemv_batch_slots/{mode:?}"),
@@ -5681,25 +5396,25 @@ mod stage3_gemm_tests {
             }
         };
         let variants = [
-            ("plain", false, false, false, false, false, false),
-            ("beta", false, true, false, false, false, false),
-            ("transb", true, false, false, false, false, false),
-            ("causal", false, false, false, true, false, false),
-            ("causal_av", true, false, false, false, true, false),
-            ("bias", false, false, true, false, false, false),
-            ("beta_bias", false, true, true, false, false, false),
-            ("w8", false, false, false, false, false, true),
-            ("w8_beta", false, true, false, false, false, true),
+            ("plain", false, false, false, false, false),
+            ("beta", false, true, false, false, false),
+            ("transb", true, false, false, false, false),
+            ("causal", false, false, false, true, false),
+            ("causal_av", true, false, false, false, true),
+            ("bias", false, false, true, false, false),
+            ("beta_bias", false, true, true, false, false),
+
+
         ];
         let mut f16_variants = vec![false];
         if gpu.has_f16() {
             f16_variants.push(true);
         }
-        for (name, transb, beta, bias, causal, causal_k, w8) in variants {
+        for (name, transb, beta, bias, causal, causal_k) in variants {
             for tile64 in [false, true] {
                 for use_f16 in &f16_variants {
                     let src = prefill_gemm_cfg(
-                        transb, beta, bias, causal, causal_k, w8, tile64, *use_f16,
+                        transb, beta, bias, causal, causal_k, tile64, *use_f16,
                     );
                     let label = format!(
                         "stage3_{name}_{}_{}",
@@ -5741,10 +5456,6 @@ mod stage3_gemm_numeric_tests {
             self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((self.0 >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
         }
-        fn i8(&mut self) -> i8 {
-            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((self.0 >> 16) as i32 % 255 - 127) as i8
-        }
     }
 
     fn vulkan() -> Option<crate::gpu::Gpu> {
@@ -5761,7 +5472,7 @@ mod stage3_gemm_numeric_tests {
 
     /// One dispatch of a generated GEMM against a CPU reference.
     ///
-    /// `w8` reads `W` as int8 bytes with `scales`, `transb` as `[k][n]`, and
+    /// `transb` reads `W` as `[k][n]`, and
     /// `heads` stacks that many independent `A`/`C` slices; `gqa` is the
     /// shader's `gqa_group` (2 makes every quality head read KV head 0).
     #[allow(clippy::too_many_arguments)]
@@ -5775,7 +5486,6 @@ mod stage3_gemm_numeric_tests {
         transb: bool,
         beta: bool,
         bias: bool,
-        w8: bool,
         heads: usize,
         gqa: usize,
         label: &str,
@@ -5784,27 +5494,9 @@ mod stage3_gemm_numeric_tests {
         let a: Vec<half::f16> = (0..heads * m * k)
             .map(|_| half::f16::from_f32(rng.f() * 0.5))
             .collect();
-        let scales: Vec<f32> = (0..n)
-            .map(|_| 0.004 + 0.026 * ((rng.f() + 1.0) * 0.5))
+        let wf: Vec<half::f16> = (0..n * k)
+            .map(|_| half::f16::from_f32(rng.f() * 0.5))
             .collect();
-        // The `w8` arm's weights are int8 bytes with a per-row scale; the f16
-        // arms are plain f16.  Keeping `q` is what lets the reference read the
-        // exact operand the kernel dequantizes.
-        let q: Vec<i8> = if w8 {
-            (0..n * k).map(|_| rng.i8()).collect()
-        } else {
-            Vec::new()
-        };
-        let wf: Vec<half::f16> = if w8 {
-            q.iter()
-                .enumerate()
-                .map(|(i, &b)| half::f16::from_f32(b as f32 * scales[i / k]))
-                .collect()
-        } else {
-            (0..n * k)
-                .map(|_| half::f16::from_f32(rng.f() * 0.5))
-                .collect()
-        };
         let bias_v: Vec<half::f16> = (0..n).map(|_| half::f16::from_f32(rng.f() * 0.1)).collect();
         let c_init: Vec<half::f16> = (0..heads * m * n)
             .map(|_| half::f16::from_f32(rng.f() * 0.25))
@@ -5812,9 +5504,7 @@ mod stage3_gemm_numeric_tests {
 
         // Operand layout: row-major `[n][k]`, or `[k][n]` for `transb`.
         let mut wbuf: Vec<u8> = Vec::new();
-        if w8 {
-            wbuf = q.iter().map(|&b| b as u8).collect();
-        } else if transb {
+        if transb {
             for c in 0..k {
                 for r in 0..n {
                     wbuf.extend_from_slice(&wf[r * k + c].to_le_bytes());
@@ -5826,18 +5516,11 @@ mod stage3_gemm_numeric_tests {
         let a_buf = gpu.storage("n.a", (a.len() * 2) as u64);
         let w_buf = gpu.storage("n.w", wbuf.len() as u64);
         let c_buf = gpu.storage("n.c", (c_init.len() * 2) as u64);
-        let s_buf = gpu.storage("n.s", (n * 4) as u64);
         let b_buf = gpu.storage("n.b", (n * 2) as u64);
         gpu.upload(&a_buf, &crate::weights::words_bytes(&a));
         gpu.upload(&w_buf, &wbuf);
         gpu.upload(&c_buf, &crate::weights::words_bytes(&c_init));
         gpu.upload(&b_buf, &crate::weights::words_bytes(&bias_v));
-        let mut sb = Vec::with_capacity(n * 4);
-        for s in &scales {
-            sb.extend_from_slice(&s.to_le_bytes());
-        }
-        gpu.upload(&s_buf, &sb);
-
         let gd = Gd {
             m: m as u32,
             n: n as u32,
@@ -5884,11 +5567,6 @@ mod stage3_gemm_numeric_tests {
                 binding: 4,
                 resource: b_buf.as_entire_binding(),
             });
-        } else if w8 {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 4,
-                resource: s_buf.as_entire_binding(),
-            });
         }
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("n.bg"),
@@ -5927,11 +5605,7 @@ mod stage3_gemm_numeric_tests {
                     for c in 0..k {
                         let av = a[(z * m + i) * k + c].to_f32();
                         // Every `heads` slice shares KV head 0 when `gqa == 2`.
-                        let wv = if w8 {
-                            q[j * k + c] as f32 * scales[j]
-                        } else {
-                            wf[j * k + c].to_f32()
-                        };
+                        let wv = wf[j * k + c].to_f32();
                         acc += (av * wv) as f64;
                     }
                     let mut want = acc as f32;
@@ -5951,7 +5625,7 @@ mod stage3_gemm_numeric_tests {
         }
         assert!(
             worst <= 0.05,
-            "{label}: max |GPU - CPU| = {worst:.4} (m={m} n={n} k={k} transb={transb} beta={beta} bias={bias} w8={w8} heads={heads})"
+            "{label}: max |GPU - CPU| = {worst:.4} (m={m} n={n} k={k} transb={transb} beta={beta} bias={bias} heads={heads})"
         );
     }
 
@@ -5973,32 +5647,10 @@ mod stage3_gemm_numeric_tests {
                     (false, true, true),
                 ] {
                     let src =
-                        prefill_gemm_cfg(transb, beta, bias, false, false, false, tile64, use_f16);
+                        prefill_gemm_cfg(transb, beta, bias, false, false, tile64, use_f16);
                     let label = format!("num_{tile}_{transb}_{beta}_{bias}_{use_f16}");
                     check(
-                        &gpu, &src, tile64, tile, tile, 32, transb, beta, bias, false, 1, 1, &label,
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn prefill_gemm_w8_matches_cpu_on_both_tiles() {
-        let Some(gpu) = vulkan() else { return };
-        let mut f16s = vec![false];
-        if gpu.has_f16() {
-            f16s.push(true);
-        }
-        for &use_f16 in &f16s {
-            for &tile64 in &[false, true] {
-                let tile = if tile64 { 64 } else { 128 };
-                for beta in [false, true] {
-                    let src =
-                        prefill_gemm_cfg(false, beta, false, false, false, true, tile64, use_f16);
-                    let label = format!("numw8_{tile}_{beta}_{use_f16}");
-                    check(
-                        &gpu, &src, tile64, tile, tile, 32, false, beta, false, true, 1, 1, &label,
+                        &gpu, &src, tile64, tile, tile, 32, transb, beta, bias, 1, 1, &label,
                     );
                 }
             }
@@ -6012,10 +5664,10 @@ mod stage3_gemm_numeric_tests {
         let Some(gpu) = vulkan() else { return };
         for &tile64 in &[false, true] {
             let tile = if tile64 { 64 } else { 128 };
-            let src = prefill_gemm_cfg(false, false, false, false, false, false, tile64, false);
+            let src = prefill_gemm_cfg(false, false, false, false, false, tile64, false);
             let label = format!("numgqa_{tile}");
             check(
-                &gpu, &src, tile64, tile, tile, 32, false, false, false, false, 2, 2, &label,
+                &gpu, &src, tile64, tile, tile, 32, false, false, false, 2, 2, &label,
             );
         }
     }

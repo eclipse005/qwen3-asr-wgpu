@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Aggregate the four mini-set arms into one WER/CER/RTFx table.
+"""Aggregate the mini-set arms into one WER/CER/RTFx table.
 
 Arms: hyps_<arm>.json written by scripts/mini_run.py (Rust) and by
 mini_eval.py (python, via --out); RTFx for the python arms is parsed from
@@ -17,13 +17,11 @@ from collections import defaultdict
 
 ARM_LABELS = {
     "py06fp16": "python-cuda 0.6B fp16 (original)",
-    "py06int8": "python-cuda 0.6B int8 (quantized)",
     "py17fp16": "python-cuda 1.7B fp16 (original)",
-    "py17int8": "python-cuda 1.7B int8 (quantized)",
     "wgpu06fp16": "wgpu-vulkan 0.6B fp16 (original)",
-    "wgpu06int8": "wgpu-vulkan 0.6B INT8 (quantized)",
+    "wgpu06w8a8": "wgpu-vulkan 0.6B W8A8 (quantized)",
     "wgpu17fp16": "wgpu-vulkan 1.7B fp16 (original)",
-    "wgpu17int8": "wgpu-vulkan 1.7B INT8 (quantized)",
+    "wgpu17w8a8": "wgpu-vulkan 1.7B W8A8 (quantized)",
 }
 
 
@@ -72,7 +70,7 @@ def main() -> int:
     arms = [x.strip() for x in a.arms.split(",") if x.strip() in report]
     short = {x: ARM_LABELS[x].replace("python-cuda", "py").replace("wgpu-vulkan", "wgpu")
              .replace(" (original)", "").replace(" (quantized)", "").replace(" fp16", "-fp16")
-             .replace(" INT8", "-INT8").replace(" int8", "-int8") for x in arms}
+             .replace(" W8A8", "-W8A8") for x in arms}
     print(f"{'group':22s} " + " ".join(f"{short[x]:>13s}" for x in arms))
     for g in all_groups:
         wcells, ccells = [], []

@@ -1004,6 +1004,9 @@ impl Inner {
         let tensors = weights::load_tensors(model_dir)?;
         crate::load_trace::note("safetensors (mmap + header)", t);
         let n_mels = config.thinker_config.audio_config.num_mel_bins;
+        let text_cfg = TextConfig::from_model_dir(model_dir)?;
+        crate::cpu_decoder::check_config(&text_cfg)?;
+        crate::quant::detect(&tensors, &text_cfg, "thinker.model")?;
         let want_cpu = selector == DeviceSelector::Cpu;
         let t = Instant::now();
         let gpu = if want_cpu {
@@ -1053,8 +1056,6 @@ impl Inner {
         if encoder.is_some() {
             crate::load_trace::note("cpu audio tower (f16->f32)", t);
         }
-        let text_cfg = TextConfig::from_model_dir(model_dir)?;
-        crate::cpu_decoder::check_config(&text_cfg)?;
         let t = Instant::now();
         crate::load_trace::transfer::reset();
         let mut decoder = match gpu {
@@ -2226,7 +2227,11 @@ impl Inner {
                     ));
                 }
                 BatchProjectionSupport::QuantizedWeights => {
-                    eprintln!("[batch] W8 weights: using the per-slot W8 decode step");
+                    eprintln!("[batch] W8A8 weights: using the per-slot W8A8 decode step");
+                    None
+                }
+                BatchProjectionSupport::SplitVocabulary => {
+                    eprintln!("[batch] this device slices the vocabulary: using per-slot decode");
                     None
                 }
                 BatchProjectionSupport::NoBindingArrays => {

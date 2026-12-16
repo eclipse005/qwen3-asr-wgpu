@@ -8,7 +8,7 @@ row shape (`id/dataset/config/lang/ref/hyp/lang_hyp/wer/cer`), plus per-clip
 loop is serial.
 
 Usage (conda env `myenv`):
-  python scripts/mini_run.py --arm rust17int8 --model D:/Qwen3-ASR/models/Qwen3-ASR-1.7B-int8 \
+  python scripts/mini_run.py --arm rust17w8a8 --model D:/Qwen3-ASR/models/Qwen3-ASR-1.7B-W8A8 \
       --out D:/mini_asr_data/results_rust --device vulkan --max-new 256
 """
 from __future__ import annotations
@@ -49,7 +49,7 @@ def parse_output(raw: str) -> tuple[str, str, float] | None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="D:/mini_asr_data")
-    ap.add_argument("--arm", required=True, help="arm name, e.g. rust17int8")
+    ap.add_argument("--arm", required=True, help="arm name, e.g. rust17w8a8")
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", default="D:/mini_asr_data/results_rust")
     ap.add_argument("--device", default="vulkan")

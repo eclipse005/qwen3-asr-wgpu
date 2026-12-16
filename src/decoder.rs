@@ -1,3 +1,5 @@
+use crate::quant::{self, PackedMatrix};
+use crate::quant_gpu::{ActivationGroups, QuantGpu};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -437,8 +439,15 @@ struct ArgmaxCfg {
 struct EmbedCfg {
     slot: u32,
     d2: u32,
-    _a: u32,
-    _b: u32,
+    first: u32,
+    end: u32,
+}
+
+struct VocabTile {
+    rows: usize,
+    embed: wgpu::BindGroup,
+    lm: wgpu::BindGroup,
+    lm_norm: wgpu::BindGroup,
 }
 
 /// Grow-only buffers for prefill.  Uniforms and small buffers are fixed-size;
@@ -671,8 +680,7 @@ struct Layer {
     o_w: wgpu::Buffer,
     gu_w: wgpu::Buffer,
     dp_w: wgpu::Buffer,
-    /// The per-row f32 scale buffers for the W8 kernels — `Some` iff the
-    /// checkpoint is int8 (see [`LayerScales`]); the f16 kernels never see them.
+    /// Per-K64-group f32 scale buffers in the shared W8A8 layout.
     qkv_s: Option<wgpu::Buffer>,
     o_s: Option<wgpu::Buffer>,
     gu_s: Option<wgpu::Buffer>,
@@ -689,17 +697,7 @@ struct Layer {
     bg_gemv_dp: wgpu::BindGroup,
     bg_gemv_qkv_norm: wgpu::BindGroup,
     bg_gemv_gu_norm: wgpu::BindGroup,
-    /// The int8 forms of the six decode GEMVs, bound against the `_w8`
-    /// pipelines with the scale buffers at their extra binding.  Built only for
-    /// an int8 checkpoint; the dispatch sites pick by [`WgpuTextDecoder::int8`].
-    bg_gemv_w8_qkv: Option<wgpu::BindGroup>,
-    bg_gemv_w8_gu: Option<wgpu::BindGroup>,
-    bg_gemv_w8_qkv_norm: Option<wgpu::BindGroup>,
-    bg_gemv_w8_o: Option<wgpu::BindGroup>,
-    bg_gemv_w8_o_rpwr2: Option<wgpu::BindGroup>,
-    bg_gemv_w8_gu_norm: Option<wgpu::BindGroup>,
-    bg_gemv_w8_dp: Option<wgpu::BindGroup>,
-    bg_gemv_w8_dp_rpwr2: Option<wgpu::BindGroup>,
+    a8: Option<[ActivationGroups; 4]>,
     bg_rms1: wgpu::BindGroup,
     bg_rms2: wgpu::BindGroup,
     bg_extract: wgpu::BindGroup,
@@ -720,21 +718,6 @@ struct Pipes {
     gemv_qkv_norm: wgpu::ComputePipeline,
     gemv_gu_norm: wgpu::ComputePipeline,
     gemv_lm_norm: wgpu::ComputePipeline,
-    /// The int8-resident forms (`shaders::gemv_w8*`, `shaders::prefill_gemm_w8`):
-    /// same granule/lane/reduction structure as the f16 kernels, half the weight
-    /// bytes on the bus, per-row scale bound alongside.  Built for every model —
-    /// an f16 checkpoint never dispatches them, and the compile cost is what
-    /// [`load_trace`] can price if it ever matters.
-    gemv_w8_o: wgpu::ComputePipeline,
-    gemv_w8_o_rpwr2: wgpu::ComputePipeline,
-    gemv_w8_dp: wgpu::ComputePipeline,
-    gemv_w8_dp_rpwr2: wgpu::ComputePipeline,
-    gemv_w8_qkv: wgpu::ComputePipeline,
-    gemv_w8_gu: wgpu::ComputePipeline,
-    gemv_w8_qkv_norm: wgpu::ComputePipeline,
-    gemv_w8_gu_norm: wgpu::ComputePipeline,
-    gemm_w8: wgpu::ComputePipeline,
-    gemm_w8_acc: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     extract: wgpu::ComputePipeline,
     gqa256: wgpu::ComputePipeline,
@@ -767,8 +750,6 @@ struct Pipes {
     gemm_av_64: wgpu::ComputePipeline,
     gemm_causal_64: wgpu::ComputePipeline,
     gemm_av_causal_64: wgpu::ComputePipeline,
-    gemm_w8_64: wgpu::ComputePipeline,
-    gemm_w8_acc_64: wgpu::ComputePipeline,
     softmax: std::collections::HashMap<usize, wgpu::ComputePipeline>,
     /// Narrower physical workgroups computing a wider tree, keyed by
     /// `(phys, tree)`; see [`softmax_blocks`] and `softmax_causal_tree`.
@@ -1160,19 +1141,15 @@ pub struct WgpuTextDecoder {
     embed_table: wgpu::Buffer,
     layers: Vec<Layer>,
     pipes: std::sync::Arc<Pipes>,
-    /// The checkpoint quantized the decoder's linears (M3): the weights sit in
-    /// VRAM as int8 with per-row scales, and every decode/prefill GEMV/GEMM
-    /// dispatch goes through the `_w8` kernels.  `embed`/`lm_head` and the
-    /// audio tower are unaffected (they are not quantized by the exporter).
-    int8: bool,
+    /// A validated W8A8 checkpoint; disjoint from the floating-point path.
+    w8a8: bool,
+    quant: Option<QuantGpu>,
     pub scratch: Scratch,
 
     bg_final_rms: wgpu::BindGroup,
-    bg_gemv_lm: wgpu::BindGroup,
-    bg_gemv_lm_norm: wgpu::BindGroup,
+    vocab_tiles: Vec<VocabTile>,
     bg_silu: wgpu::BindGroup,
     bg_argmax: wgpu::BindGroup,
-    bg_embed: wgpu::BindGroup,
     norm_buf: wgpu::Buffer,
     /// port-time scaffolding: the prefill output hidden states [s, hs] f16
     pub debug_prefill_h: Option<wgpu::Buffer>,
@@ -1208,7 +1185,11 @@ impl WgpuTextDecoder {
         let t = std::time::Instant::now();
         let w = weights::load_tensors(model_dir)?;
         crate::load_trace::note("decoder: tensors", t);
-        let int8 = checkpoint_is_int8(&w, prefix)?;
+        let w8a8 = quant::detect(&w, &cfg, prefix)?;
+        let quant = w8a8.then(|| QuantGpu::new(&gpu)).transpose()?;
+        let quant_workspace = w8a8.then(|| QuantGpu::workspace(
+            &gpu, 1, cfg.hidden_size.max(cfg.q_dim()).max(cfg.intermediate_size)
+        )).transpose()?;
         let use_f16 = gpu.use_f16_kernel();
         let hs = cfg.hidden_size;
         let q_dim = cfg.q_dim();
@@ -1236,13 +1217,6 @@ impl WgpuTextDecoder {
             &gpu,
             "prefill_gemm",
             &[(0, true), (1, true), (2, false)],
-            3,
-            true,
-        );
-        let gemm_w8_pl = family_layout_dyn(
-            &gpu,
-            "prefill_gemm_w8",
-            &[(0, true), (1, true), (2, false), (4, true)],
             3,
             true,
         );
@@ -1287,39 +1261,6 @@ impl WgpuTextDecoder {
                 "gemv",
                 None,
             ),
-            PipeJob::new("gemv_w8_o", shaders::gemv_w8_mode(hs, q_dim, true, sg_mode, gemv_rpw()), "gemv", None),
-            PipeJob::new(
-                "gemv_w8_o_rpwr2",
-                shaders::gemv_w8_rpwr_mode(hs, q_dim, true, sg_mode, gemv_rpw(), 2),
-                "gemv",
-                None,
-            ),
-            PipeJob::new("gemv_w8_dp", shaders::gemv_w8_mode(hs, inter, true, sg_mode, gemv_rpw()), "gemv", None),
-            PipeJob::new(
-                "gemv_w8_dp_rpwr2",
-                shaders::gemv_w8_rpwr_mode(hs, inter, true, sg_mode, gemv_rpw(), 2),
-                "gemv",
-                None,
-            ),
-            // The plain (norm-not-folded) qkv/gu forms exist only so the
-            // per-op debug probes keep their exact f16 shape on an int8 model;
-            // the shipped decode loop uses the `_norm` fused forms above.
-            PipeJob::new("gemv_w8_qkv", shaders::gemv_w8_mode(cfg.fused_qkv_cols(), hs, false, sg_mode, gemv_rpw()), "gemv", None),
-            PipeJob::new("gemv_w8_gu", shaders::gemv_w8_mode(2 * inter, hs, false, sg_mode, gemv_rpw()), "gemv", None),
-            PipeJob::new(
-                "gemv_w8_qkv_norm",
-                shaders::gemv_norm_w8_mode(cfg.fused_qkv_cols(), hs, false, sg_mode, hs, rms_bs, cfg.rms_norm_eps),
-                "gemv",
-                None,
-            ),
-            PipeJob::new(
-                "gemv_w8_gu_norm",
-                shaders::gemv_norm_w8_mode(2 * inter, hs, false, sg_mode, hs, rms_bs, cfg.rms_norm_eps),
-                "gemv",
-                None,
-            ),
-            PipeJob::new("gemm_w8", shaders::prefill_gemm_cfg(false, false, false, false, false, true, false, use_f16), "gemm", Some(&gemm_w8_pl)),
-            PipeJob::new("gemm_w8_acc", shaders::prefill_gemm_cfg(false, true, false, false, false, true, false, use_f16), "gemm", Some(&gemm_w8_pl)),
             PipeJob::new("rms_norm", shaders::rms_norm(hs, rms_bs), "rms_norm", None),
             PipeJob::new("qkv_extract", shaders::qkv_extract(nqh, nkvh, hd), "qkv_extract", None),
             PipeJob::new("gqa256", shaders::gqa_decode_single(nqh, nkvh, hd, 256, GQA_SINGLE_CAP), "gqa", Some(&gqa_pl)),
@@ -1345,8 +1286,6 @@ impl WgpuTextDecoder {
             PipeJob::new("gemm_av_64", shaders::prefill_gemm_64(true, false, use_f16), "gemm", Some(&gemm_pl)),
             PipeJob::new("gemm_causal_64", shaders::prefill_gemm_causal_64(use_f16), "gemm", Some(&gemm_pl)),
             PipeJob::new("gemm_av_causal_64", shaders::prefill_gemm_causal_av_64(use_f16), "gemm", Some(&gemm_pl)),
-            PipeJob::new("gemm_w8_64", shaders::prefill_gemm_w8_64(false, use_f16), "gemm", Some(&gemm_w8_pl)),
-            PipeJob::new("gemm_w8_acc_64", shaders::prefill_gemm_w8_64(true, use_f16), "gemm", Some(&gemm_w8_pl)),
             PipeJob::new("softmax32", shaders::softmax_causal_mode(32, sm_mode), "softmax", Some(&sm_pl)),
             PipeJob::new("softmax64", shaders::softmax_causal_mode(64, sm_mode), "softmax", Some(&sm_pl)),
             PipeJob::new("softmax128", shaders::softmax_causal_mode(128, sm_mode), "softmax", Some(&sm_pl)),
@@ -1382,16 +1321,6 @@ impl WgpuTextDecoder {
             gemv_qkv_norm: take("gemv_qkv_norm")?,
             gemv_gu_norm: take("gemv_gu_norm")?,
             gemv_lm_norm: take("gemv_lm_norm")?,
-            gemv_w8_o: take("gemv_w8_o")?,
-            gemv_w8_o_rpwr2: take("gemv_w8_o_rpwr2")?,
-            gemv_w8_dp: take("gemv_w8_dp")?,
-            gemv_w8_dp_rpwr2: take("gemv_w8_dp_rpwr2")?,
-            gemv_w8_qkv: take("gemv_w8_qkv")?,
-            gemv_w8_gu: take("gemv_w8_gu")?,
-            gemv_w8_qkv_norm: take("gemv_w8_qkv_norm")?,
-            gemv_w8_gu_norm: take("gemv_w8_gu_norm")?,
-            gemm_w8: take("gemm_w8")?,
-            gemm_w8_acc: take("gemm_w8_acc")?,
             rms_norm: take("rms_norm")?,
             extract: take("qkv_extract")?,
             gqa256: take("gqa256")?,
@@ -1417,8 +1346,6 @@ impl WgpuTextDecoder {
             gemm_av_64: take("gemm_av_64")?,
             gemm_causal_64: take("gemm_causal_64")?,
             gemm_av_causal_64: take("gemm_av_causal_64")?,
-            gemm_w8_64: take("gemm_w8_64")?,
-            gemm_w8_acc_64: take("gemm_w8_acc_64")?,
             softmax: std::collections::HashMap::from([
                 (32, take("softmax32")?),
                 (64, take("softmax64")?),
@@ -1494,6 +1421,8 @@ impl WgpuTextDecoder {
                 embed.cols
             );
         }
+        anyhow::ensure!(embed.data.len() as u64 <= gpu.limits.max_buffer_size,
+            "original tied vocabulary exceeds this GPU's maximum allocation; use CPU");
         let embed_table = upload_weight(&mut up, "embed_tokens", &embed)?;
         crate::load_trace::note("decoder: embed upload", t_embed);
         let norm_buf = upload_vec(
@@ -1505,14 +1434,9 @@ impl WgpuTextDecoder {
         let cap = KV_INITIAL_CAP.min(max_seq);
         let kv_words = nkvh * cap * hd / 2;
         let u_argmax = up.uniform("u_argmax", 16);
-        let u_embed = up.uniform("u_embed", 16);
         up.upload(
             &u_argmax,
             bytemuck::bytes_of(&ArgmaxCfg { n: vocab as u32, slot: 0, _a: 0, _b: 0 }),
-        )?;
-        up.upload(
-            &u_embed,
-            bytemuck::bytes_of(&EmbedCfg { slot: 0, d2: (hs / 2) as u32, _a: 0, _b: 0 }),
         )?;
 
         let gemv_bg = |pipe: &wgpu::ComputePipeline,
@@ -1527,45 +1451,6 @@ impl WgpuTextDecoder {
                     wgpu::BindGroupEntry { binding: 0, resource: wt.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: y.as_entire_binding() },
-                ],
-            })
-        };
-        // The int8 forms: same weight/activation/output bindings plus the
-        // per-row f32 scale buffer (`gemv_w8` binding 3, `gemv_norm_w8`
-        // binding 4 — after the norm weights).
-        let gemv_w8_bg = |pipe: &wgpu::ComputePipeline,
-                          wt: &wgpu::Buffer,
-                          x: &wgpu::Buffer,
-                          y: &wgpu::Buffer,
-                          s: &wgpu::Buffer|
-         -> wgpu::BindGroup {
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gemv_w8"),
-                layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wt.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: y.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: s.as_entire_binding() },
-                ],
-            })
-        };
-        let gemv_norm_w8_bg = |pipe: &wgpu::ComputePipeline,
-                               wt: &wgpu::Buffer,
-                               x: &wgpu::Buffer,
-                               y: &wgpu::Buffer,
-                               nw: &wgpu::Buffer,
-                               s: &wgpu::Buffer|
-         -> wgpu::BindGroup {
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gemv_norm_w8"),
-                layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wt.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: y.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: nw.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: s.as_entire_binding() },
                 ],
             })
         };
@@ -1607,11 +1492,12 @@ impl WgpuTextDecoder {
         // things this load does, and only one of them is on the critical path.
         // The channel bounds the lookahead to a couple of layers' host memory.
         std::thread::scope(|scope| -> Result<()> {
+            let cfg = &cfg;
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<LayerWeights>>(PREFETCH_LAYERS);
         scope.spawn(move || {
             for i in 0..nl {
                 let p = format!("{prefix}.layers.{i}");
-                if tx.send(convert_layer(&w, &p, int8)).is_err() {
+                if tx.send(convert_layer(&w, &p, w8a8, &cfg)).is_err() {
                     break; // consumer went away
                 }
             }
@@ -1667,20 +1553,10 @@ impl WgpuTextDecoder {
             let bg_gemv_dp = gemv_bg(&pipes.gemv_dp, &dp, &scratch.activated, &scratch.h);
             let bg_gemv_dp_rpwr2 =
                 gemv_bg(&pipes.gemv_dp_rpwr2, &dp, &scratch.activated, &scratch.h);
-            let (bg_gemv_w8_qkv, bg_gemv_w8_gu, bg_gemv_w8_qkv_norm, bg_gemv_w8_o, bg_gemv_w8_o_rpwr2, bg_gemv_w8_gu_norm, bg_gemv_w8_dp, bg_gemv_w8_dp_rpwr2) =
-                match (&qkv_s, &o_s, &gu_s, &dp_s) {
-                    (Some(qs), Some(os), Some(gs), Some(ds)) => (
-                        Some(gemv_w8_bg(&pipes.gemv_w8_qkv, &qkv, &scratch.norm1, &scratch.qkv, qs)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_gu, &gu, &scratch.norm2, &scratch.gate_up, gs)),
-                        Some(gemv_norm_w8_bg(&pipes.gemv_w8_qkv_norm, &qkv, &scratch.h, &scratch.qkv, &iln, qs)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_o, &o, &scratch.attn_out, &scratch.h, os)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_o_rpwr2, &o, &scratch.attn_out, &scratch.h, os)),
-                        Some(gemv_norm_w8_bg(&pipes.gemv_w8_gu_norm, &gu, &scratch.h, &scratch.gate_up, &pln, gs)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_dp, &dp, &scratch.activated, &scratch.h, ds)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_dp_rpwr2, &dp, &scratch.activated, &scratch.h, ds)),
-                    ),
-                    _ => (None, None, None, None, None, None, None, None),
-                };
+            let a8 = bind_w8a8_step(
+                quant.as_ref(), quant_workspace.as_ref(), &gpu, &cfg, &scratch,
+                [&qkv, &o, &gu, &dp], [&qkv_s, &o_s, &gu_s, &dp_s],
+            )?;
             let bg_rms1 = rms_bg(&scratch.h, &iln, &scratch.norm1);
             let bg_rms2 = rms_bg(&scratch.h, &pln, &scratch.norm2);
 
@@ -1721,14 +1597,7 @@ impl WgpuTextDecoder {
                 bg_gemv_gu,
                 bg_gemv_gu_norm,
                 bg_gemv_dp,
-                bg_gemv_w8_qkv,
-                bg_gemv_w8_gu,
-                bg_gemv_w8_qkv_norm,
-                bg_gemv_w8_o,
-                bg_gemv_w8_o_rpwr2,
-                bg_gemv_w8_gu_norm,
-                bg_gemv_w8_dp,
-                bg_gemv_w8_dp_rpwr2,
+                a8,
                 bg_rms1,
                 bg_rms2,
                 bg_extract,
@@ -1742,8 +1611,7 @@ impl WgpuTextDecoder {
 
         let t_tail = std::time::Instant::now();
         let bg_final_rms = rms_bg(&scratch.h, &norm_buf, &scratch.final_norm);
-        let bg_gemv_lm = gemv_bg(&pipes.gemv_lm, &embed_table, &scratch.final_norm, &scratch.logits);
-        let bg_gemv_lm_norm = gemv_norm_bg(&pipes.gemv_lm_norm, &embed_table, &scratch.h, &scratch.logits, &norm_buf);
+        let vocab_tiles = bind_vocab(&gpu, &pipes, &cfg, &embed_table, &scratch, &norm_buf)?;
         let bg_silu = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("silu"),
             layout: &pipes.silu.get_bind_group_layout(0),
@@ -1760,16 +1628,6 @@ impl WgpuTextDecoder {
                 wgpu::BindGroupEntry { binding: 0, resource: scratch.logits.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: scratch.token.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: u_argmax.as_entire_binding() },
-            ],
-        });
-        let bg_embed = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("embed"),
-            layout: &pipes.embed.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: embed_table.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: scratch.token.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: scratch.h.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: u_embed.as_entire_binding() },
             ],
         });
 
@@ -1795,14 +1653,13 @@ impl WgpuTextDecoder {
             embed_table,
             layers,
             pipes: std::sync::Arc::new(pipes),
-            int8,
+            w8a8,
+            quant,
             scratch,
             bg_final_rms,
-            bg_gemv_lm,
-            bg_gemv_lm_norm,
+            vocab_tiles,
             bg_silu,
             bg_argmax,
-            bg_embed,
             norm_buf,
             debug_prefill_h: None,
             debug_l0_h: None,
@@ -1815,7 +1672,7 @@ impl WgpuTextDecoder {
     /// adds one merge dispatch per layer).
     pub fn dispatches_per_step(&self, cur_len: usize) -> usize {
         let per_layer = if cur_len > GQA_SINGLE_CAP { 10 } else { 9 };
-        1 + self.cfg.num_hidden_layers * per_layer + 3
+        self.vocab_tiles.len() + self.cfg.num_hidden_layers * (per_layer + 6 * usize::from(self.w8a8)) + self.vocab_tiles.len() + 1
     }
 
     /// The device the decoder lives on — shared with the GPU audio tower.
@@ -2050,23 +1907,23 @@ impl WgpuTextDecoder {
         let k = |name: &str| skip == name;
 
         if embed {
-            cp.set_pipeline(&self.pipes.embed);
-            cp.set_bind_group(0, &self.bg_embed, &[]);
-            cp.dispatch_workgroups(1, 1, 1);
+            self.encode_embed(cp);
         }
 
         for l in &self.layers[lo..hi] {
             if want(LayerBlock::Qkv) && !k("qkv") {
-                if self.int8 {
-                    cp.set_pipeline(&self.pipes.gemv_w8_qkv_norm);
-                    cp.set_bind_group(0, l.bg_gemv_w8_qkv_norm.as_ref().expect("int8 bind groups"), &[]);
+                if self.w8a8 {
+                    cp.set_pipeline(&self.pipes.rms_norm);
+                    cp.set_bind_group(0, &l.bg_rms1, &[]);
+                    cp.dispatch_workgroups(1, 1, 1);
+                    self.run_w8a8(cp, l, 0);
                 } else {
                     cp.set_pipeline(&self.pipes.gemv_qkv_norm);
                     cp.set_bind_group(0, &l.bg_gemv_qkv_norm, &[]);
+                    cp.dispatch_workgroups(norm_grid(cfg.fused_qkv_cols()), 1, 1);
                 }
-                cp.dispatch_workgroups(norm_grid(cfg.fused_qkv_cols()), 1, 1);
             }
-            if want(LayerBlock::Qkv) && d("qkv") {
+            if !self.w8a8 && want(LayerBlock::Qkv) && d("qkv") {
                 cp.dispatch_workgroups(norm_grid(cfg.fused_qkv_cols()), 1, 1);
             }
 
@@ -2089,42 +1946,36 @@ impl WgpuTextDecoder {
 
             let rpwr = gemv_rpwr_o_dp(cfg.hidden_size);
             if want(LayerBlock::O) && !k("o") {
-                if self.int8 {
-                    let bg = if rpwr == 2 {
-                        &l.bg_gemv_w8_o_rpwr2
-                    } else {
-                        &l.bg_gemv_w8_o
-                    };
-                    cp.set_pipeline(if rpwr == 2 {
-                        &self.pipes.gemv_w8_o_rpwr2
-                    } else {
-                        &self.pipes.gemv_w8_o
-                    });
-                    cp.set_bind_group(0, bg.as_ref().expect("int8 bind groups"), &[]);
-                } else if rpwr == 2 {
+                if self.w8a8 {
+                    self.run_w8a8(cp, l, 1);
+                } else {
+                    if rpwr == 2 {
                     cp.set_pipeline(&self.pipes.gemv_o_rpwr2);
                     cp.set_bind_group(0, &l.bg_gemv_o_rpwr2, &[]);
                 } else {
                     cp.set_pipeline(&self.pipes.gemv_o);
                     cp.set_bind_group(0, &l.bg_gemv_o, &[]);
+                    }
+                    cp.dispatch_workgroups(gemv_grid(cfg.hidden_size) / rpwr as u32, 1, 1);
                 }
-                cp.dispatch_workgroups(gemv_grid(cfg.hidden_size) / rpwr as u32, 1, 1);
             }
-            if want(LayerBlock::O) && d("o") {
+            if !self.w8a8 && want(LayerBlock::O) && d("o") {
                 cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
             }
 
             if want(LayerBlock::Gu) && !k("gu") {
-                if self.int8 {
-                    cp.set_pipeline(&self.pipes.gemv_w8_gu_norm);
-                    cp.set_bind_group(0, l.bg_gemv_w8_gu_norm.as_ref().expect("int8 bind groups"), &[]);
+                if self.w8a8 {
+                    cp.set_pipeline(&self.pipes.rms_norm);
+                    cp.set_bind_group(0, &l.bg_rms2, &[]);
+                    cp.dispatch_workgroups(1, 1, 1);
+                    self.run_w8a8(cp, l, 2);
                 } else {
                     cp.set_pipeline(&self.pipes.gemv_gu_norm);
                     cp.set_bind_group(0, &l.bg_gemv_gu_norm, &[]);
+                    cp.dispatch_workgroups(norm_grid(2 * cfg.intermediate_size), 1, 1);
                 }
-                cp.dispatch_workgroups(norm_grid(2 * cfg.intermediate_size), 1, 1);
             }
-            if want(LayerBlock::Gu) && d("gu") {
+            if !self.w8a8 && want(LayerBlock::Gu) && d("gu") {
                 cp.dispatch_workgroups(norm_grid(2 * cfg.intermediate_size), 1, 1);
             }
 
@@ -2138,40 +1989,30 @@ impl WgpuTextDecoder {
             }
 
             if want(LayerBlock::Dp) && !k("dp") {
-                if self.int8 {
-                    let bg = if rpwr == 2 {
-                        &l.bg_gemv_w8_dp_rpwr2
-                    } else {
-                        &l.bg_gemv_w8_dp
-                    };
-                    cp.set_pipeline(if rpwr == 2 {
-                        &self.pipes.gemv_w8_dp_rpwr2
-                    } else {
-                        &self.pipes.gemv_w8_dp
-                    });
-                    cp.set_bind_group(0, bg.as_ref().expect("int8 bind groups"), &[]);
-                } else if rpwr == 2 {
+                if self.w8a8 {
+                    self.run_w8a8(cp, l, 3);
+                } else {
+                    if rpwr == 2 {
                     cp.set_pipeline(&self.pipes.gemv_dp_rpwr2);
                     cp.set_bind_group(0, &l.bg_gemv_dp_rpwr2, &[]);
                 } else {
                     cp.set_pipeline(&self.pipes.gemv_dp);
                     cp.set_bind_group(0, &l.bg_gemv_dp, &[]);
+                    }
+                    cp.dispatch_workgroups(gemv_grid(cfg.hidden_size) / rpwr as u32, 1, 1);
                 }
-                cp.dispatch_workgroups(gemv_grid(cfg.hidden_size) / rpwr as u32, 1, 1);
             }
-            if want(LayerBlock::Dp) && d("dp") {
+            if !self.w8a8 && want(LayerBlock::Dp) && d("dp") {
                 cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
             }
         }
 
         if tail {
         if !k("lm") {
-        cp.set_pipeline(&self.pipes.gemv_lm_norm);
-        cp.set_bind_group(0, &self.bg_gemv_lm_norm, &[]);
-        cp.dispatch_workgroups(norm_grid(cfg.vocab_size), 1, 1);
+        self.encode_lm(cp, true);
         }
         if d("lm") {
-            cp.dispatch_workgroups(norm_grid(cfg.vocab_size), 1, 1);
+            self.encode_lm(cp, true);
         }
 
         if !k("argmax") {
@@ -2449,9 +2290,7 @@ impl WgpuTextDecoder {
 
     /// Embed dispatch into an already-open compute pass.
     pub fn debug_dispatch_embed(&self, cp: &mut wgpu::ComputePass) {
-        cp.set_pipeline(&self.pipes.embed);
-        cp.set_bind_group(0, &self.bg_embed, &[]);
-        cp.dispatch_workgroups(1, 1, 1);
+        self.encode_embed(cp);
     }
 
     /// The single-block attention pipeline (probe scaffolding).
@@ -2473,70 +2312,10 @@ impl WgpuTextDecoder {
     /// residual; per-step uniforms are written for `pos`.
     pub fn debug_encode_layer(&self, enc: &mut wgpu::CommandEncoder, l: usize, pos: usize) {
         self.write_step_uniforms(pos);
-        let cfg = &self.cfg;
-        let cur_len = pos + 1;
-        let gemv_grid = |rows: usize| (rows / gemv_rpw()) as u32;
-        let silu_grid = grid_xy((cfg.intermediate_size / 2).div_ceil(256));
-        let layer = &self.layers[l];
         let mut cp = enc.begin_compute_pass(&Default::default());
-        let w8 = self.int8;
-        cp.set_pipeline(&self.pipes.rms_norm);
-        cp.set_bind_group(0, &layer.bg_rms1, &[]);
-        cp.dispatch_workgroups(1, 1, 1);
-        cp.set_pipeline(if w8 { &self.pipes.gemv_w8_qkv } else { &self.pipes.gemv_qkv });
-        cp.set_bind_group(
-            0,
-            if w8 {
-                layer.bg_gemv_w8_qkv.as_ref().expect("int8 bind groups")
-            } else {
-                &layer.bg_gemv_qkv
-            },
-            &[],
-        );
-        cp.dispatch_workgroups(gemv_grid(cfg.fused_qkv_cols()), 1, 1);
-        cp.set_pipeline(&self.pipes.extract);
-        cp.set_bind_group(0, &layer.bg_extract, &[]);
-        cp.dispatch_workgroups(1, (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1);
-        self.encode_gqa(&mut cp, layer, cur_len);
-        cp.set_pipeline(if w8 { &self.pipes.gemv_w8_o } else { &self.pipes.gemv_o });
-        cp.set_bind_group(
-            0,
-            if w8 {
-                layer.bg_gemv_w8_o.as_ref().expect("int8 bind groups")
-            } else {
-                &layer.bg_gemv_o
-            },
-            &[],
-        );
-        cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
-        cp.set_pipeline(&self.pipes.rms_norm);
-        cp.set_bind_group(0, &layer.bg_rms2, &[]);
-        cp.dispatch_workgroups(1, 1, 1);
-        cp.set_pipeline(if w8 { &self.pipes.gemv_w8_gu } else { &self.pipes.gemv_gu });
-        cp.set_bind_group(
-            0,
-            if w8 {
-                layer.bg_gemv_w8_gu.as_ref().expect("int8 bind groups")
-            } else {
-                &layer.bg_gemv_gu
-            },
-            &[],
-        );
-        cp.dispatch_workgroups(gemv_grid(2 * cfg.intermediate_size), 1, 1);
-        cp.set_pipeline(&self.pipes.silu);
-        cp.set_bind_group(0, &self.bg_silu, &[]);
-        cp.dispatch_workgroups(silu_grid.0, silu_grid.1, 1);
-        cp.set_pipeline(if w8 { &self.pipes.gemv_w8_dp } else { &self.pipes.gemv_dp });
-        cp.set_bind_group(
-            0,
-            if w8 {
-                layer.bg_gemv_w8_dp.as_ref().expect("int8 bind groups")
-            } else {
-                &layer.bg_gemv_dp
-            },
-            &[],
-        );
-        cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
+        for op in 0..9 {
+            self.debug_dispatch_op(&mut cp, l, pos, op);
+        }
     }
 
     /// Dispatch the decoder tail: final norm + lm_head + argmax.
@@ -2550,9 +2329,7 @@ impl WgpuTextDecoder {
         cp.set_pipeline(&self.pipes.rms_norm);
         cp.set_bind_group(0, &self.bg_final_rms, &[]);
         cp.dispatch_workgroups(1, 1, 1);
-        cp.set_pipeline(&self.pipes.gemv_lm);
-        cp.set_bind_group(0, &self.bg_gemv_lm, &[]);
-        cp.dispatch_workgroups((self.cfg.vocab_size / 8) as u32, 1, 1);
+        self.encode_lm(cp, false);
         cp.set_pipeline(&self.pipes.argmax);
         cp.set_bind_group(0, &self.bg_argmax, &[]);
         cp.dispatch_workgroups(1, 1, 1);
@@ -2577,35 +2354,72 @@ impl WgpuTextDecoder {
         let cfg = &self.cfg;
         let gemv_grid = |rows: usize| (rows / gemv_rpw()) as u32;
         let layer = &self.layers[l];
-        let w8 = self.int8;
         match op {
             0 => { cp.set_pipeline(&self.pipes.rms_norm); cp.set_bind_group(0, &layer.bg_rms1, &[]); cp.dispatch_workgroups(1, 1, 1); }
             1 => {
-                cp.set_pipeline(if w8 { &self.pipes.gemv_w8_qkv } else { &self.pipes.gemv_qkv });
-                cp.set_bind_group(0, if w8 { layer.bg_gemv_w8_qkv.as_ref().expect("int8 bind groups") } else { &layer.bg_gemv_qkv }, &[]);
-                cp.dispatch_workgroups(gemv_grid(cfg.fused_qkv_cols()), 1, 1);
+                if self.w8a8 {
+                    self.run_w8a8(cp, layer, 0);
+                } else {
+                    cp.set_pipeline(&self.pipes.gemv_qkv);
+                    cp.set_bind_group(0, &layer.bg_gemv_qkv, &[]);
+                    cp.dispatch_workgroups(gemv_grid(cfg.fused_qkv_cols()), 1, 1);
+                }
             }
             2 => { cp.set_pipeline(&self.pipes.extract); cp.set_bind_group(0, &layer.bg_extract, &[]); cp.dispatch_workgroups(1, (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1); }
             3 => self.encode_gqa(cp, layer, pos + 1),
             4 => {
-                cp.set_pipeline(if w8 { &self.pipes.gemv_w8_o } else { &self.pipes.gemv_o });
-                cp.set_bind_group(0, if w8 { layer.bg_gemv_w8_o.as_ref().expect("int8 bind groups") } else { &layer.bg_gemv_o }, &[]);
-                cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
+                if self.w8a8 {
+                    self.run_w8a8(cp, layer, 1);
+                } else {
+                    cp.set_pipeline(&self.pipes.gemv_o);
+                    cp.set_bind_group(0, &layer.bg_gemv_o, &[]);
+                    cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
+                }
             }
             5 => { cp.set_pipeline(&self.pipes.rms_norm); cp.set_bind_group(0, &layer.bg_rms2, &[]); cp.dispatch_workgroups(1, 1, 1); }
             6 => {
-                cp.set_pipeline(if w8 { &self.pipes.gemv_w8_gu } else { &self.pipes.gemv_gu });
-                cp.set_bind_group(0, if w8 { layer.bg_gemv_w8_gu.as_ref().expect("int8 bind groups") } else { &layer.bg_gemv_gu }, &[]);
-                cp.dispatch_workgroups(gemv_grid(2 * cfg.intermediate_size), 1, 1);
+                if self.w8a8 {
+                    self.run_w8a8(cp, layer, 2);
+                } else {
+                    cp.set_pipeline(&self.pipes.gemv_gu);
+                    cp.set_bind_group(0, &layer.bg_gemv_gu, &[]);
+                    cp.dispatch_workgroups(gemv_grid(2 * cfg.intermediate_size), 1, 1);
+                }
             }
             7 => { cp.set_pipeline(&self.pipes.silu); cp.set_bind_group(0, &self.bg_silu, &[]); cp.dispatch_workgroups(((cfg.intermediate_size / 2).div_ceil(256)) as u32, 1, 1); }
             8 => {
-                cp.set_pipeline(if w8 { &self.pipes.gemv_w8_dp } else { &self.pipes.gemv_dp });
-                cp.set_bind_group(0, if w8 { layer.bg_gemv_w8_dp.as_ref().expect("int8 bind groups") } else { &layer.bg_gemv_dp }, &[]);
-                cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
+                if self.w8a8 {
+                    self.run_w8a8(cp, layer, 3);
+                } else {
+                    cp.set_pipeline(&self.pipes.gemv_dp);
+                    cp.set_bind_group(0, &layer.bg_gemv_dp, &[]);
+                    cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
+                }
             }
             _ => panic!("debug_encode_op: op {op} out of range"),
         }
+    }
+
+    fn encode_embed(&self, cp: &mut wgpu::ComputePass<'_>) {
+        cp.set_pipeline(&self.pipes.embed);
+        for tile in &self.vocab_tiles {
+            cp.set_bind_group(0, &tile.embed, &[]);
+            cp.dispatch_workgroups(1, 1, 1);
+        }
+    }
+
+    fn encode_lm(&self, cp: &mut wgpu::ComputePass<'_>, fused_norm: bool) {
+        cp.set_pipeline(if fused_norm { &self.pipes.gemv_lm_norm } else { &self.pipes.gemv_lm });
+        let rows_per_group = if fused_norm { GEMV_NORM_RPW } else { gemv_rpw() };
+        for tile in &self.vocab_tiles {
+            cp.set_bind_group(0, if fused_norm { &tile.lm_norm } else { &tile.lm }, &[]);
+            cp.dispatch_workgroups((tile.rows / rows_per_group) as u32, 1, 1);
+        }
+    }
+
+    fn run_w8a8(&self, cp: &mut wgpu::ComputePass<'_>, layer: &Layer, index: usize) {
+        self.quant.as_ref().expect("W8A8 pipelines")
+            .run(cp, &layer.a8.as_ref().expect("W8A8 layer bindings")[index]);
     }
 
     fn read_token(&self) -> Result<i32> {
@@ -2713,10 +2527,13 @@ impl WgpuTextDecoder {
             + c.hidden_size * c.q_dim()
             + 2 * c.intermediate_size * c.hidden_size
             + c.hidden_size * c.intermediate_size) as u64;
-        // int8 residency: one byte per weight plus the per-row f32 scale of
-        // each matrix (`lm_head`/embed stay f16 either way).
-        let per_layer = if self.int8 {
-            elems + (c.fused_qkv_cols() + c.hidden_size + 2 * c.intermediate_size + c.hidden_size) as u64 * 4
+        let per_layer = if self.w8a8 {
+            [(c.fused_qkv_cols(), c.hidden_size), (c.hidden_size, c.q_dim()),
+                (2 * c.intermediate_size, c.hidden_size), (c.hidden_size, c.intermediate_size)]
+                .into_iter().map(|(n, k)| {
+                    (n.div_ceil(quant::TILE) * quant::TILE * k.div_ceil(quant::GROUP) *
+                        (quant::GROUP + std::mem::size_of::<f32>())) as u64
+                }).sum::<u64>()
         } else {
             elems * 2
         };
@@ -2805,14 +2622,9 @@ impl WgpuTextDecoder {
             bytemuck::bytes_of(&RmsCfg { eps: cfg.rms_norm_eps, _a: 0.0, _b: 0.0, _c: 0.0 }),
         )?;
         let u_argmax = up.uniform("u_argmax", 16);
-        let u_embed = up.uniform("u_embed", 16);
         up.upload(
             &u_argmax,
             bytemuck::bytes_of(&ArgmaxCfg { n: vocab as u32, slot: 0, _a: 0, _b: 0 }),
-        )?;
-        up.upload(
-            &u_embed,
-            bytemuck::bytes_of(&EmbedCfg { slot: 0, d2: (hs / 2) as u32, _a: 0, _b: 0 }),
         )?;
 
         let gemv_bg = |pipe: &wgpu::ComputePipeline,
@@ -2827,42 +2639,6 @@ impl WgpuTextDecoder {
                     wgpu::BindGroupEntry { binding: 0, resource: wt.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: y.as_entire_binding() },
-                ],
-            })
-        };
-        let gemv_w8_bg = |pipe: &wgpu::ComputePipeline,
-                          wt: &wgpu::Buffer,
-                          x: &wgpu::Buffer,
-                          y: &wgpu::Buffer,
-                          s: &wgpu::Buffer|
-         -> wgpu::BindGroup {
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gemv_w8"),
-                layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wt.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: y.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: s.as_entire_binding() },
-                ],
-            })
-        };
-        let gemv_norm_w8_bg = |pipe: &wgpu::ComputePipeline,
-                               wt: &wgpu::Buffer,
-                               x: &wgpu::Buffer,
-                               y: &wgpu::Buffer,
-                               nw: &wgpu::Buffer,
-                               s: &wgpu::Buffer|
-         -> wgpu::BindGroup {
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gemv_norm_w8"),
-                layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wt.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: y.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: nw.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: s.as_entire_binding() },
                 ],
             })
         };
@@ -2896,6 +2672,10 @@ impl WgpuTextDecoder {
             })
         };
 
+        let quant = self.quant.clone();
+        let quant_workspace = self.w8a8.then(|| QuantGpu::workspace(
+            &gpu, 1, cfg.hidden_size.max(cfg.q_dim()).max(cfg.intermediate_size)
+        )).transpose()?;
         let mut layers = Vec::with_capacity(self.layers.len());
         for src in self.layers.iter() {
             let k_cache = gpu.storage("k_cache", (kv_words * 4) as u64);
@@ -2923,20 +2703,10 @@ impl WgpuTextDecoder {
             let bg_gemv_dp = gemv_bg(&pipes.gemv_dp, &dp, &scratch.activated, &scratch.h);
             let bg_gemv_dp_rpwr2 =
                 gemv_bg(&pipes.gemv_dp_rpwr2, &dp, &scratch.activated, &scratch.h);
-            let (bg_gemv_w8_qkv, bg_gemv_w8_gu, bg_gemv_w8_qkv_norm, bg_gemv_w8_o, bg_gemv_w8_o_rpwr2, bg_gemv_w8_gu_norm, bg_gemv_w8_dp, bg_gemv_w8_dp_rpwr2) =
-                match (&qkv_s, &o_s, &gu_s, &dp_s) {
-                    (Some(qs), Some(os), Some(gs), Some(ds)) => (
-                        Some(gemv_w8_bg(&pipes.gemv_w8_qkv, &qkv, &scratch.norm1, &scratch.qkv, qs)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_gu, &gu, &scratch.norm2, &scratch.gate_up, gs)),
-                        Some(gemv_norm_w8_bg(&pipes.gemv_w8_qkv_norm, &qkv, &scratch.h, &scratch.qkv, &iln, qs)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_o, &o, &scratch.attn_out, &scratch.h, os)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_o_rpwr2, &o, &scratch.attn_out, &scratch.h, os)),
-                        Some(gemv_norm_w8_bg(&pipes.gemv_w8_gu_norm, &gu, &scratch.h, &scratch.gate_up, &pln, gs)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_dp, &dp, &scratch.activated, &scratch.h, ds)),
-                        Some(gemv_w8_bg(&pipes.gemv_w8_dp_rpwr2, &dp, &scratch.activated, &scratch.h, ds)),
-                    ),
-                    _ => (None, None, None, None, None, None, None, None),
-                };
+            let a8 = bind_w8a8_step(
+                quant.as_ref(), quant_workspace.as_ref(), &gpu, &cfg, &scratch,
+                [&qkv, &o, &gu, &dp], [&qkv_s, &o_s, &gu_s, &dp_s],
+            )?;
             let bg_rms1 = rms_bg(&scratch.h, &iln, &scratch.norm1);
             let bg_rms2 = rms_bg(&scratch.h, &pln, &scratch.norm2);
             let (bg_extract, bg_gqa, bg_gqa_split) = kv_bind_groups_res(
@@ -2984,14 +2754,7 @@ impl WgpuTextDecoder {
                 bg_gemv_gu_norm,
                 bg_gemv_dp,
                 bg_gemv_dp_rpwr2,
-                bg_gemv_w8_qkv,
-                bg_gemv_w8_gu,
-                bg_gemv_w8_qkv_norm,
-                bg_gemv_w8_o,
-                bg_gemv_w8_o_rpwr2,
-                bg_gemv_w8_gu_norm,
-                bg_gemv_w8_dp,
-                bg_gemv_w8_dp_rpwr2,
+                a8,
                 bg_rms1,
                 bg_rms2,
                 bg_extract,
@@ -3004,9 +2767,7 @@ impl WgpuTextDecoder {
         let norm_buf = self.norm_buf.clone();
         let embed_table = self.embed_table.clone();
         let bg_final_rms = rms_bg(&scratch.h, &norm_buf, &scratch.final_norm);
-        let bg_gemv_lm = gemv_bg(&pipes.gemv_lm, &embed_table, &scratch.final_norm, &scratch.logits);
-        let bg_gemv_lm_norm =
-            gemv_norm_bg(&pipes.gemv_lm_norm, &embed_table, &scratch.h, &scratch.logits, &norm_buf);
+        let vocab_tiles = bind_vocab(&gpu, &pipes, &cfg, &embed_table, &scratch, &norm_buf)?;
         let bg_silu = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("silu"),
             layout: &pipes.silu.get_bind_group_layout(0),
@@ -3023,16 +2784,6 @@ impl WgpuTextDecoder {
                 wgpu::BindGroupEntry { binding: 0, resource: scratch.logits.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: scratch.token.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: u_argmax.as_entire_binding() },
-            ],
-        });
-        let bg_embed = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("embed"),
-            layout: &pipes.embed.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: embed_table.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: scratch.token.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: scratch.h.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: u_embed.as_entire_binding() },
             ],
         });
         up.finish()?;
@@ -3061,14 +2812,13 @@ impl WgpuTextDecoder {
             embed_table,
             layers,
             pipes: self.pipes.clone(),
-            int8: self.int8,
+            w8a8: self.w8a8,
+            quant,
             scratch,
             bg_final_rms,
-            bg_gemv_lm,
-            bg_gemv_lm_norm,
+            vocab_tiles,
             bg_silu,
             bg_argmax,
-            bg_embed,
             norm_buf,
             debug_prefill_h: None,
             debug_l0_h: None,
@@ -3257,17 +3007,18 @@ pub(crate) enum BatchProjectionSupport {
     TooManySlots,
     QuantizedWeights,
     NoBindingArrays,
+    SplitVocabulary,
 }
 
 fn batch_projection_support(
     width: usize,
-    int8: bool,
+    w8a8: bool,
     binding_arrays: bool,
 ) -> BatchProjectionSupport {
     use BatchProjectionSupport::*;
     match width {
         0..=1 => TooFewSlots,
-        _ if int8 => QuantizedWeights,
+        _ if w8a8 => QuantizedWeights,
         _ if !binding_arrays => NoBindingArrays,
         _ if width > MAX_BATCH => TooManySlots,
         _ => Available,
@@ -3276,7 +3027,12 @@ fn batch_projection_support(
 
 impl BatchProjections {
     pub(crate) fn support(base: &WgpuTextDecoder, width: usize) -> BatchProjectionSupport {
-        batch_projection_support(width, base.int8, base.gpu.supports_binding_array())
+        let support = batch_projection_support(width, base.w8a8, base.gpu.supports_binding_array());
+        if support == BatchProjectionSupport::Available && base.vocab_tiles.len() != 1 {
+            BatchProjectionSupport::SplitVocabulary
+        } else {
+            support
+        }
     }
 
     /// Whether the fused floating-point projection kernels can be used for this
@@ -3300,7 +3056,7 @@ impl BatchProjections {
         // Slots are expected to be forks of one decoder, but never accept I8
         // bytes at this floating-point-only entry point, even in a mixed pool.
         anyhow::ensure!(
-            slots.iter().all(|slot| !slot.int8),
+            slots.iter().all(|slot| !slot.w8a8),
             "fused batch projections require floating-point weights in every slot"
         );
 
@@ -3749,9 +3505,7 @@ impl BatchProjections {
             // The token the caller seeded becomes layer 0's input, exactly the
             // dispatch `encode_step_slice(embed = true)` issues for b=1.
             for d in slots.iter() {
-                cp.set_pipeline(&d.pipes.embed);
-                cp.set_bind_group(0, &d.bg_embed, &[]);
-                cp.dispatch_workgroups(1, 1, 1);
+                d.encode_embed(&mut cp);
             }
             for l in 0..nl {
                 // The norm is one workgroup per slot (the shipped kernel), then
@@ -3952,7 +3706,7 @@ pub struct PrefillSeg<'a> {
 ///
 /// The arithmetic per row is the same statements in the same order as
 /// [`WgpuTextDecoder::prefill`]; only the dispatch grouping changes.  Segments
-/// that need the slab attention path (>4096 rows) or an int8 checkpoint take the
+/// that need the slab attention path (>4096 rows) or a W8A8 checkpoint take the
 /// single-segment path, because those two variants would need per-segment slab
 /// bookkeeping for no measurable gain at segment lengths.
 pub fn prefill_batch(
@@ -3975,7 +3729,7 @@ pub fn prefill_batch(
         })
         .collect();
 
-    let flat = !slots[0].int8 && plans.iter().all(|(len, _)| !slab_path(*len));
+    let flat = !slots[0].w8a8 && plans.iter().all(|(len, _)| !slab_path(*len));
     if plans.len() < 2 || !flat {
         return (0..slots.len())
             .map(|i| slots[i].prefill(plans[i].1, plans[i].0, 0))
@@ -4478,9 +4232,7 @@ impl WgpuTextDecoder {
             cp.set_pipeline(&self.pipes.rms_norm);
             cp.set_bind_group(0, &bg_fn, &[]);
             cp.dispatch_workgroups(1, 1, 1);
-            cp.set_pipeline(&self.pipes.gemv_lm);
-            cp.set_bind_group(0, &self.bg_gemv_lm, &[]);
-            cp.dispatch_workgroups((cfg.vocab_size / 8) as u32, 1, 1);
+            self.encode_lm(&mut cp, false);
             cp.set_pipeline(&self.pipes.argmax);
             cp.set_bind_group(0, &self.bg_argmax, &[]);
             cp.dispatch_workgroups(1, 1, 1);
@@ -4512,6 +4264,86 @@ impl WgpuTextDecoder {
         staging.unmap();
         Ok(tokens)
     }
+}
+
+/// Keep the same original floating-point rows, even on an adapter whose
+/// binding range is smaller than the full vocabulary. Only bindings are
+/// sliced; the table is never duplicated or requantized. Each gather tests
+/// its range, each head dispatch writes the corresponding logits in place,
+/// and selection is still one global argmax over all tokens.
+fn bind_vocab(
+    gpu: &Gpu, pipes: &Pipes, cfg: &TextConfig, table: &wgpu::Buffer, scratch: &Scratch,
+    norm: &wgpu::Buffer,
+) -> Result<Vec<VocabTile>> {
+    let row_bytes = cfg.hidden_size as u64 * 2;
+    let max_bind = gpu.limits.max_storage_buffer_binding_size;
+    let align = u64::from(gpu.limits.min_storage_buffer_offset_alignment);
+    let granularity = (align as usize / 2).max(gemv_rpw()).max(GEMV_NORM_RPW);
+    let length = if table.size() <= max_bind {
+        cfg.vocab_size
+    } else {
+        ((max_bind / row_bytes) as usize / granularity) * granularity
+    };
+    anyhow::ensure!(length != 0 && row_bytes % 4 == 0 && align.is_power_of_two(),
+        "cannot bind a floating-point vocabulary tile on this GPU");
+    let slice = |buffer, offset: u64, size| wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer, offset, size: std::num::NonZeroU64::new(size),
+    });
+    let entries = |kind: &str, pipe: &wgpu::ComputePipeline, entries: &[(u32, wgpu::BindingResource)]| {
+        let entries: Vec<_> = entries.iter().map(|(binding, resource)| wgpu::BindGroupEntry {
+            binding: *binding, resource: resource.clone(),
+        }).collect();
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(kind), layout: &pipe.get_bind_group_layout(0), entries: &entries,
+        })
+    };
+    let mut tiles = Vec::new();
+    for first in (0..cfg.vocab_size).step_by(length) {
+        let rows = length.min(cfg.vocab_size - first);
+        anyhow::ensure!(rows % GEMV_NORM_RPW == 0 && rows % gemv_rpw() == 0 &&
+            first as u64 * row_bytes % align == 0 && first as u64 * 2 % align == 0,
+            "unaligned floating-point vocabulary tile");
+        let weight = slice(table, first as u64 * row_bytes, rows as u64 * row_bytes);
+        let logits = slice(&scratch.logits, first as u64 * 2, rows as u64 * 2);
+        let u = gpu.uniform("qwen.vocab_range", 16);
+        gpu.upload(&u, bytemuck::bytes_of(&EmbedCfg {
+            slot: 0, d2: (cfg.hidden_size / 2) as u32,
+            first: first as u32, end: (first + rows) as u32,
+        }));
+        tiles.push(VocabTile {
+            rows,
+            embed: entries("qwen.vocab_gather", &pipes.embed, &[
+                (0,weight.clone()), (1,scratch.token.as_entire_binding()),
+                (2,scratch.h.as_entire_binding()), (3,u.as_entire_binding()),
+            ]),
+            lm: entries("qwen.vocab_project", &pipes.gemv_lm, &[
+                (0,weight.clone()), (1,scratch.final_norm.as_entire_binding()), (2,logits.clone()),
+            ]),
+            lm_norm: entries("qwen.vocab_norm_project", &pipes.gemv_lm_norm, &[
+                (0,weight), (1,scratch.h.as_entire_binding()), (2,logits), (3,norm.as_entire_binding()),
+            ]),
+        });
+    }
+    Ok(tiles)
+}
+
+fn bind_w8a8_step(
+    quant: Option<&QuantGpu>, workspace: Option<&wgpu::Buffer>, gpu: &Gpu, cfg: &TextConfig,
+    scratch: &Scratch, w: [&wgpu::Buffer; 4], scales: [&Option<wgpu::Buffer>; 4],
+) -> Result<Option<[ActivationGroups; 4]>> {
+    let Some(quant) = quant else { return Ok(None); };
+    let a = workspace.expect("W8A8 workspace");
+    let h = cfg.hidden_size;
+    let i = cfg.intermediate_size;
+    let bind = |k: usize, n: usize, index: usize, x, y, residual| {
+        quant.bind(gpu, a, x, w[index], scales[index].as_ref().expect("W8A8 scales"), y, 1, n, k, residual)
+    };
+    Ok(Some([
+        bind(h, cfg.fused_qkv_cols(), 0, &scratch.norm1, &scratch.qkv, false)?,
+        bind(cfg.q_dim(), h, 1, &scratch.attn_out, &scratch.h, true)?,
+        bind(h, 2 * i, 2, &scratch.norm2, &scratch.gate_up, false)?,
+        bind(i, h, 3, &scratch.activated, &scratch.h, true)?,
+    ]))
 }
 
 fn family_layout(
@@ -4570,7 +4402,7 @@ fn upload_weight(up: &mut BulkUpload, label: &str, w: &PackedWeight) -> Result<w
     Ok(b)
 }
 
-/// Upload raw bytes (the int8 layers' scale buffers) as a storage binding.
+/// Upload raw bytes (for example group scale buffers) as a storage binding.
 fn upload_bytes(up: &mut BulkUpload, label: &str, v: &[u8]) -> Result<wgpu::Buffer> {
     let b = up.storage(label, v.len() as u64);
     up.upload(&b, v)?;
@@ -4615,13 +4447,10 @@ fn fused_pieces(
         return Ok(pieces);
     }
 
-    // An I8 part in an f16 fusion group is a malformed file: the GPU path for
-    // int8 checkpoints is [`fused_i8_pieces`] (weights stay resident), so a
-    // silent dequantize here would put f16 bytes where the W8 kernels expect
-    // int8 — fail loudly instead.
+    // Packed matrices must never reach the float fusion path.
     anyhow::ensure!(
         tensors.iter().all(|t| t.dtype != Dtype::I8),
-        "mixed I8/float fusion for {prefix}: the exporter quantizes whole groups"
+        "packed weights cannot be used by the float projection kernel ({prefix})"
     );
 
     let mut out = Vec::with_capacity(total_bytes(&tensors)?);
@@ -4631,38 +4460,6 @@ fn fused_pieces(
         t.narrow_f16_into(&mut out[start..])?;
     }
     Ok(vec![(0, out.into())])
-}
-
-/// Fuse an I8 fusion group into the device's resident-int8 form: per-part zero-
-/// copy byte pieces (the file's own rows, u32-word aligned because every part's
-/// `cols` is a multiple of 4) plus the per-row f32 scales concatenated in the
-/// *same part order* — fused row `r` must read `S[r]`, and the ordering bug M2
-/// made impossible is exactly the one this function could reintroduce, so
-/// weights and scales travel together and `concat_rows`-style order is the
-/// only order they can have.
-fn fused_i8_pieces(
-    w: &HashMap<String, weights::RawTensor>,
-    prefix: &str,
-    parts: &[&str],
-) -> Result<(Vec<(u64, bytes::Bytes)>, bytes::Bytes)> {
-    let mut pieces = Vec::with_capacity(parts.len());
-    let mut scales = Vec::new();
-    let mut off = 0u64;
-    let mut cols: Option<usize> = None;
-    for p in parts {
-        let name = format!("{prefix}.{p}.weight");
-        let m = weights::get_int8(w, &name)?;
-        anyhow::ensure!(
-            cols.map(|c| c == m.cols).unwrap_or(true),
-            "{prefix}: fused int8 parts disagree on cols ({cols:?} vs {})",
-            m.cols
-        );
-        cols = Some(m.cols);
-        pieces.push((off, m.data.clone()));
-        off += m.data.len() as u64;
-        scales.extend_from_slice(&m.scale);
-    }
-    Ok((pieces, scales.into()))
 }
 
 /// How many layers of converted weights the prefetch thread may run ahead with.
@@ -4678,11 +4475,7 @@ struct LayerWeights {
     o: PackedWeight,
     gu: Vec<(u64, bytes::Bytes)>,
     dp: PackedWeight,
-    /// `Some` iff this layer's linears are int8-resident (the M3 layout): f32
-    /// LE per-row scales for `qkv | o | gu | dp` in fused row order, while
-    /// `qkv`/`o`/`gu`/`dp` then carry the raw int8 bytes the W8 kernels read.
-    /// `None` is the f16 checkpoint.  The exporter quantizes a layer's linears
-    /// all-or-none, and [`convert_layer`] fails anything in between.
+    /// Packed W8A8 projections carry one float scale per output row and K64 group.
     scales: Option<LayerScales>,
     iln: Vec<half::f16>,
     pln: Vec<half::f16>,
@@ -4690,8 +4483,7 @@ struct LayerWeights {
     kn: Vec<half::f16>,
 }
 
-/// The four scale buffers of an int8 layer, in fused row order — the buffer
-/// the W8 kernels' `S` binding reads.
+/// W8A8 scales in the same group/tile order as the code tensors.
 struct LayerScales {
     qkv: bytes::Bytes,
     o: bytes::Bytes,
@@ -4699,61 +4491,41 @@ struct LayerScales {
     dp: bytes::Bytes,
 }
 
-/// Whether the checkpoint quantized the decoder's linears at all.  The
-/// exporter does so checkpoint-wide, so layer 0's `q_proj` decides; every
-/// layer is held to that answer by [`convert_layer`].
-fn checkpoint_is_int8(w: &HashMap<String, weights::RawTensor>, prefix: &str) -> Result<bool> {
-    let name = format!("{prefix}.layers.0.self_attn.q_proj.weight");
-    let t = w
-        .get(&name)
-        .ok_or_else(|| anyhow!("weight not found: {name}"))?;
-    Ok(t.dtype == Dtype::I8)
-}
-
-/// Read one layer's tensors out of the checkpoint in upload-ready form.
-///
-/// `int8` is the checkpoint-wide mode ([`checkpoint_is_int8`]); an f16 layer
-/// with an I8 part (or the reverse) is a malformed file and an error here, not
-/// a silent dequantize — the W8 kernels would read the wrong bytes.
-fn convert_layer(w: &HashMap<String, weights::RawTensor>, p: &str, int8: bool) -> Result<LayerWeights> {
+/// Convert float or packed W8A8 decoder weights without precision fallback.
+fn convert_layer(w: &HashMap<String, weights::RawTensor>, p: &str, w8a8: bool, cfg: &TextConfig) -> Result<LayerWeights> {
     let iln = weights::get_vector(w, &format!("{p}.input_layernorm.weight"))?;
     let pln = weights::get_vector(w, &format!("{p}.post_attention_layernorm.weight"))?;
     let qn = weights::get_vector(w, &format!("{p}.self_attn.q_norm.weight"))?;
     let kn = weights::get_vector(w, &format!("{p}.self_attn.k_norm.weight"))?;
-    if int8 {
-        let (qkv, qkv_s) =
-            fused_i8_pieces(w, &format!("{p}.self_attn"), &["q_proj", "k_proj", "v_proj"])?;
-        let (gu, gu_s) = fused_i8_pieces(w, &format!("{p}.mlp"), &["gate_proj", "up_proj"])?;
-        let o = weights::get_int8(w, &format!("{p}.self_attn.o_proj.weight"))?;
-        let dp = weights::get_int8(w, &format!("{p}.mlp.down_proj.weight"))?;
+    if w8a8 {
+        let (h, q, k, i) = (cfg.hidden_size, cfg.q_dim(), cfg.kv_dim(), cfg.intermediate_size);
+        let part = |name, n, k| PackedMatrix::load(w, &format!("{p}.{name}.weight"), n, k);
+        let qkv = PackedMatrix::fuse(&[
+            part("self_attn.q_proj", q, h)?, part("self_attn.k_proj", k, h)?,
+            part("self_attn.v_proj", k, h)?,
+        ])?;
+        let gu = PackedMatrix::fuse(&[part("mlp.gate_proj", i, h)?, part("mlp.up_proj", i, h)?])?;
+        let o = part("self_attn.o_proj", h, q)?;
+        let dp = part("mlp.down_proj", h, i)?;
+        let scales = |p: &PackedMatrix| p.scales.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>().into();
         return Ok(LayerWeights {
-            // The int8 bytes ride in `PackedWeight`'s data slot (the upload is
-            // dtype-blind); `scales` is what says how to read them back.
-            o: PackedWeight { data: o.data.clone(), rows: o.rows, cols: o.cols },
-            dp: PackedWeight { data: dp.data.clone(), rows: dp.rows, cols: dp.cols },
-            qkv,
-            gu,
-            scales: Some(LayerScales {
-                qkv: qkv_s,
-                o: o.scale.clone(),
-                gu: gu_s,
-                dp: dp.scale.clone(),
-            }),
-            iln,
-            pln,
-            qn,
-            kn,
+            scales: Some(LayerScales { qkv: scales(&qkv), o: scales(&o), gu: scales(&gu), dp: scales(&dp) }),
+            qkv: vec![(0, qkv.codes)],
+            gu: vec![(0, gu.codes)],
+            o: PackedWeight { data: o.codes, rows: o.n, cols: o.k },
+            dp: PackedWeight { data: dp.codes, rows: dp.n, cols: dp.k },
+            iln, pln, qn, kn,
         });
     }
     let o_name = format!("{p}.self_attn.o_proj.weight");
     anyhow::ensure!(
         w.get(&o_name).map(|t| t.dtype != Dtype::I8).unwrap_or(false),
-        "{o_name} is I8 in an otherwise-f16 checkpoint; quantize the whole decoder or none"
+        "{o_name} is not a usable floating-point projection"
     );
     let dp_name = format!("{p}.mlp.down_proj.weight");
     anyhow::ensure!(
         w.get(&dp_name).map(|t| t.dtype != Dtype::I8).unwrap_or(false),
-        "{dp_name} is I8 in an otherwise-f16 checkpoint; quantize the whole decoder or none"
+        "{dp_name} is not a usable floating-point projection"
     );
     Ok(LayerWeights {
         o: weights::get_matrix(w, &o_name)?,
@@ -4824,14 +4596,14 @@ impl WgpuTextDecoder {
         if let Some(e) = oom_err {
             return Err(anyhow::anyhow!(
                 "GPU out of memory during prefill ({s} tokens, about {audio_min:.1} min of audio). \
-                 Try the int8 checkpoint, shorter segments, or the CPU backend. Caused by: {e}"
+                 Try a W8A8 checkpoint, shorter segments, or the CPU backend. Caused by: {e}"
             ));
         }
         if let Some(e) = validation_err {
             return Err(anyhow::anyhow!(
                 "GPU resource allocation failed during prefill ({s} tokens, about {audio_min:.1} \
                  min of audio) — usually VRAM exhausted, so a buffer came back invalid. \
-                 Try the int8 checkpoint, shorter segments, or the CPU backend. Caused by: {e}"
+                 Try a W8A8 checkpoint, shorter segments, or the CPU backend. Caused by: {e}"
             ));
         }
         result
@@ -4929,10 +4701,10 @@ impl WgpuTextDecoder {
         up.finish()?;
 
         let gpu = &self.gpu;
-        let (gemm_pipe, gemm_acc_pipe, gemm_causal_pipe, gemm_av_causal_pipe, gemm_av_pipe, gemm_w8_pipe, gemm_w8_acc_pipe) = if bm == 64 {
-            (&self.pipes.gemm_64, &self.pipes.gemm_acc_64, &self.pipes.gemm_causal_64, &self.pipes.gemm_av_causal_64, &self.pipes.gemm_av_64, &self.pipes.gemm_w8_64, &self.pipes.gemm_w8_acc_64)
+        let (gemm_pipe, gemm_acc_pipe, gemm_causal_pipe, gemm_av_causal_pipe, gemm_av_pipe) = if bm == 64 {
+            (&self.pipes.gemm_64, &self.pipes.gemm_acc_64, &self.pipes.gemm_causal_64, &self.pipes.gemm_av_causal_64, &self.pipes.gemm_av_64)
         } else {
-            (&self.pipes.gemm, &self.pipes.gemm_acc, &self.pipes.gemm_causal, &self.pipes.gemm_av_causal, &self.pipes.gemm_av, &self.pipes.gemm_w8, &self.pipes.gemm_w8_acc)
+            (&self.pipes.gemm, &self.pipes.gemm_acc, &self.pipes.gemm_causal, &self.pipes.gemm_av_causal, &self.pipes.gemm_av)
         };
         let gemm_bg = |pipe: &wgpu::ComputePipeline,
                        a: &wgpu::Buffer,
@@ -4967,46 +4739,6 @@ impl WgpuTextDecoder {
                             size: std::num::NonZeroU64::new(64),
                         }),
                     },
-                ],
-            })
-        };
-        // The int8 weight GEMM: `gemm_bg` plus the per-row f32 scale buffer at
-        // binding 4 (the shader's `S8`).
-        let gemm_w8_bg = |pipe: &wgpu::ComputePipeline,
-                          a: &wgpu::Buffer,
-                          w: &wgpu::Buffer,
-                          s: &wgpu::Buffer,
-                          c: &wgpu::Buffer,
-                          coff: u64,
-                          u_gd: &wgpu::Buffer|
-         -> wgpu::BindGroup {
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("p.gemm_w8"),
-                layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: a.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: w.as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: if coff == 0 {
-                            c.as_entire_binding()
-                        } else {
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: c,
-                                offset: coff,
-                                size: None,
-                            })
-                        },
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: u_gd,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(64),
-                        }),
-                    },
-                    wgpu::BindGroupEntry { binding: 4, resource: s.as_entire_binding() },
                 ],
             })
         };
@@ -5048,36 +4780,18 @@ impl WgpuTextDecoder {
                 );
             }};
         }
-        // The int8 weight GEMM — `gemm!` with the scale buffer.  Dispatched only
-        // on an int8 checkpoint (`self.int8`), and only for the four weight
-        // operands; the attention GEMMs stay f16.
-        macro_rules! gemm_w8 {
-            ($cp:expr, $pipe:expr, $a:expr, $w:expr, $s:expr, $c:expr, $m:expr, $n:expr, $k:expr,
-             $ldc:expr, $bsa:expr, $bsb:expr, $bsc:expr, $gx:expr, $gy:expr, $gz:expr) => {{
-                let slot = gd_slot;
-                gd_slot += 1;
-                assert!(slot < MAX_GEMMS as usize, "prefill: GEMM uniform slots exhausted");
-                let off = ((slot) * 256) as u64;
-                gpu.queue.write_buffer(&u_gd, off, bytemuck::bytes_of(&GDims {
-                    m: $m as u32,
-                    n: $n as u32,
-                    k: $k as u32,
-                    ldc: $ldc as u32,
-                    bsa: $bsa as u32,
-                    bsb: $bsb as u32,
-                    bsc: $bsc as u32,
-                    beta: 0,
-                    row0: 0,
-                    lda: $k as u32,
-                    q_off: kv_start as u32,
-                    gqa_group: 1,
-                }));
-                let bg = gemm_w8_bg($pipe, $a, $w, $s, $c, 0u64, &u_gd);
-                $cp.set_pipeline($pipe);
-                $cp.set_bind_group(0, &bg, &[off as u32]);
-                $cp.dispatch_workgroups($gx, $gy, $gz);
-            }};
-        }
+        let quant_workspace = self.w8a8.then(|| QuantGpu::workspace(
+            gpu, s, hs.max(cfg.q_dim()).max(inter)
+        )).transpose()?;
+        #[allow(clippy::too_many_arguments)]
+        let project_a8 = |cp: &mut wgpu::ComputePass<'_>, x, w, scales: &Option<wgpu::Buffer>,
+                          y, n, k, residual| -> Result<()> {
+            let quant = self.quant.as_ref().expect("W8A8 pipelines");
+            let bindings = quant.bind(gpu, quant_workspace.as_ref().expect("W8A8 workspace"),
+                x, w, scales.as_ref().expect("W8A8 scales"), y, s, n, k, residual)?;
+            quant.run(cp, &bindings);
+            Ok(())
+        };
 
         let silu_grid = self.write_silu_rows(s);
         let softmax_grid = grid_xy(nqh * s);
@@ -5213,13 +4927,8 @@ impl WgpuTextDecoder {
             cp.dispatch_workgroups(s as u32, 1, 1);
 
             if !sk("p_qkv") {
-                if self.int8 {
-                    gemm_w8!(
-                        &mut cp, gemm_w8_pipe, &normed, &layer.qkv_w,
-                        layer.qkv_s.as_ref().expect("int8 scale buffers"), &qkv,
-                        s, cfg.fused_qkv_cols(), hs, cfg.fused_qkv_cols(), 0, 0, 0,
-                        (cfg.fused_qkv_cols() / bn) as u32, (mp / bm) as u32, 1
-                    );
+                if self.w8a8 {
+                    project_a8(&mut cp, &normed, &layer.qkv_w, &layer.qkv_s, &qkv, cfg.fused_qkv_cols(), hs, false)?;
                 } else {
                     gemm!(
                         &mut cp, gemm_pipe, &normed, &layer.qkv_w, &qkv,
@@ -5500,13 +5209,8 @@ impl WgpuTextDecoder {
             }
 
             if !sk("p_o") {
-                if self.int8 {
-                    gemm_w8!(
-                        &mut cp, gemm_w8_acc_pipe, &attn_flat, &layer.o_w,
-                        layer.o_s.as_ref().expect("int8 scale buffers"), &h_buf,
-                        s, hs, nqh * hd, hs, 0, 0, 0,
-                        (hs / bn) as u32, (mp / bm) as u32, 1
-                    );
+                if self.w8a8 {
+                    project_a8(&mut cp, &attn_flat, &layer.o_w, &layer.o_s, &h_buf, hs, nqh * hd, true)?;
                 } else {
                     gemm!(
                         &mut cp, gemm_acc_pipe, &attn_flat, &layer.o_w, &h_buf,
@@ -5534,13 +5238,8 @@ impl WgpuTextDecoder {
             }
 
             if !sk("p_gu") {
-                if self.int8 {
-                    gemm_w8!(
-                        &mut cp, gemm_w8_pipe, &norm2, &layer.gu_w,
-                        layer.gu_s.as_ref().expect("int8 scale buffers"), &gu,
-                        s, 2 * inter, hs, 2 * inter, 0, 0, 0,
-                        ((2 * inter) / bn) as u32, (mp / bm) as u32, 1
-                    );
+                if self.w8a8 {
+                    project_a8(&mut cp, &norm2, &layer.gu_w, &layer.gu_s, &gu, 2 * inter, hs, false)?;
                 } else {
                     gemm!(
                         &mut cp, gemm_pipe, &norm2, &layer.gu_w, &gu,
@@ -5567,13 +5266,8 @@ impl WgpuTextDecoder {
             }
 
             if !sk("p_dp") {
-                if self.int8 {
-                    gemm_w8!(
-                        &mut cp, gemm_w8_acc_pipe, &activated, &layer.dp_w,
-                        layer.dp_s.as_ref().expect("int8 scale buffers"), &h_buf,
-                        s, hs, inter, hs, 0, 0, 0,
-                        (hs / bn) as u32, (mp / bm) as u32, 1
-                    );
+                if self.w8a8 {
+                    project_a8(&mut cp, &activated, &layer.dp_w, &layer.dp_s, &h_buf, hs, inter, true)?;
                 } else {
                     gemm!(
                         &mut cp, gemm_acc_pipe, &activated, &layer.dp_w, &h_buf,
@@ -5617,9 +5311,7 @@ impl WgpuTextDecoder {
         cp.set_pipeline(&self.pipes.rms_norm);
         cp.set_bind_group(0, &bg_fn, &[]);
         cp.dispatch_workgroups(1, 1, 1);
-        cp.set_pipeline(&self.pipes.gemv_lm);
-        cp.set_bind_group(0, &self.bg_gemv_lm, &[]);
-        cp.dispatch_workgroups((cfg.vocab_size / 8) as u32, 1, 1);
+        self.encode_lm(&mut cp, false);
         cp.set_pipeline(&self.pipes.argmax);
         cp.set_bind_group(0, &self.bg_argmax, &[]);
         cp.dispatch_workgroups(1, 1, 1);
@@ -5652,13 +5344,13 @@ mod batch_projection_tests {
 
     #[test]
     fn fused_batch_projections_require_float_weights_binding_arrays_and_supported_width() {
-        for int8 in [false, true] {
+        for w8a8 in [false, true] {
             for binding_arrays in [false, true] {
                 for width in [0, 1, 2, 4, MAX_BATCH, MAX_BATCH + 1] {
                     assert_eq!(
-                        batch_projection_support(width, int8, binding_arrays) == Available,
-                        !int8 && binding_arrays && (2..=MAX_BATCH).contains(&width),
-                        "width={width}, int8={int8}, binding_arrays={binding_arrays}"
+                        batch_projection_support(width, w8a8, binding_arrays) == Available,
+                        !w8a8 && binding_arrays && (2..=MAX_BATCH).contains(&width),
+                        "width={width}, w8a8={w8a8}, binding_arrays={binding_arrays}"
                     );
                 }
             }
