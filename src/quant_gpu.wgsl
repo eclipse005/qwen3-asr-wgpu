@@ -160,6 +160,52 @@ fn product_m1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
     output[pos] = pack2x16float(acc);
 }
 
+// Deep K (e.g. the down projection): use one half of the stored N16 tile
+// per group. More output groups and twice the K lanes expose parallel work
+// when N is small. Stage the scale product alongside the exact integer dot
+// (a 64-term 8-bit dot fits exactly in f32). N8 keeps the two arrays' worth of
+// state within the same 6 KiB as the N16 kernel.
+var<workgroup> deep_partial: array<vec2<f32>, DECODE_K_GROUPS * 8u>;
+
+@compute @workgroup_size(8, 16)
+fn product_m1_deep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) id: vec3<u32>) {
+    let tile = wg.x / 2u;
+    let first = (wg.x & 1u) * 8u;
+    let ng = groups();
+    if (wg.x * 8u + id.x < shape.n) {
+        let lane = first + id.x;
+        for (var g = id.y; g < ng; g += 16u) {
+            let a = g * 17u;
+            let w = tile * ng + g;
+            let sa = bitcast<f32>(a8[a]);
+            let sw = w_scale[w * 16u + lane];
+            var d = 0i;
+            for (var j = 0u; j < 16u; j++) {
+                d += integer_dot(a8[a + 1u + j], w8[(w * 16u + j) * 16u + lane]);
+            }
+            deep_partial[g * 8u + id.x] = vec2<f32>(f32(d), sa * sw);
+        }
+    }
+    workgroupBarrier();
+
+    let pair = id.x * 2u;
+    let col = wg.x * 8u + pair;
+    if (id.y != 0u || pair >= 8u || col >= shape.n) { return; }
+    // Both halves of any valid packed output word are within N. Keep the
+    // original left-to-right FMA chain, and the unchanged residual/FP16
+    // epilogue. No global scale loads remain in this dependent loop.
+    var acc = vec2<f32>(0.0);
+    for (var g = 0u; g < ng; g++) {
+        let off = g * 8u + pair;
+        let lo = deep_partial[off];
+        let hi = deep_partial[off + 1u];
+        acc = fma(vec2<f32>(lo.x, hi.x), vec2<f32>(lo.y, hi.y), acc);
+    }
+    let pos = col / 2u;
+    if (shape.residual != 0u) { acc += unpack2x16float(output[pos]); }
+    output[pos] = pack2x16float(acc);
+}
+
 // Prefill: 32 rows x 64 output channels, with a 4 x 4 register tile per
 // invocation. Binding 6 is the SAME packed weight buffer as binding 2, viewed
 // as four adjacent channels; only one view is bound for each entry point.
