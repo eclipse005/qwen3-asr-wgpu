@@ -79,3 +79,45 @@ fn product(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) i
     if (shape.residual != 0u) { acc += unpack2x16float(output[pos]); }
     output[pos] = pack2x16float(acc);
 }
+
+// B1: one workgroup per N16 tile, rather than eight tiles with one K
+// scan per output pair. Each y lane owns distinct K64 groups; the x
+// lanes read neighboring packed weight words. Keep the original ordered
+// FP32 scale/FMA epilogue so extra parallelism does not change rounding.
+// Maximum supported K64 group count is mirrored in quant_gpu.rs.
+const DECODE_K_GROUPS: u32 = 96u;
+var<workgroup> partial: array<vec2<i32>, DECODE_K_GROUPS * 8u>;
+
+@compute @workgroup_size(8, 8)
+fn product_m1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) id: vec3<u32>) {
+    let lane = id.x * 2u;
+    let col = wg.x * 16u + lane;
+    let ng = groups();
+    if (col < shape.n) {
+        for (var g = id.y; g < ng; g += 8u) {
+            let a = g * 17u;
+            let w = wg.x * ng + g;
+            var d = vec2<i32>(0);
+            for (var j = 0u; j < 16u; j++) {
+                let x = a8[a + 1u + j];
+                let i = (w * 16u + j) * 16u + lane;
+                d += vec2<i32>(integer_dot(x, w8[i]), integer_dot(x, w8[i + 1u]));
+            }
+            partial[g * 8u + id.x] = d;
+        }
+    }
+    // Include all lanes, even in a partial N or K tile.
+    workgroupBarrier();
+    if (id.y != 0u || col >= shape.n) { return; }
+
+    var acc = vec2<f32>(0.0);
+    for (var g = 0u; g < ng; g++) {
+        let sa = bitcast<f32>(a8[g * 17u]);
+        let s = (wg.x * ng + g) * 16u + lane;
+        acc = fma(vec2<f32>(partial[g * 8u + id.x]),
+                  sa * vec2<f32>(w_scale[s], w_scale[s + 1u]), acc);
+    }
+    let pos = col / 2u;
+    if (shape.residual != 0u) { acc += unpack2x16float(output[pos]); }
+    output[pos] = pack2x16float(acc);
+}
