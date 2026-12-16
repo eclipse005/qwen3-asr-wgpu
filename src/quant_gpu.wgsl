@@ -19,6 +19,25 @@ fn byte_code(x: f32, scale: f32) -> u32 {
     return bitcast<u32>(i) & 255u;
 }
 
+// All 64 lanes call this after filling values/maxima.
+fn store_a8_group(a: u32, lane: u32) {
+    workgroupBarrier();
+    for (var step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) { maxima[lane] = max(maxima[lane], maxima[lane + step]); }
+        workgroupBarrier();
+    }
+    let mx = maxima[0];
+    let scale = select(max(mx / 127.0, 1.17549435e-38), 1.0, mx == 0.0);
+    if (lane == 0u) { a8[a] = bitcast<u32>(scale); }
+    if (lane < 16u) {
+        let at = 4u * lane;
+        a8[a + 1u + lane] = byte_code(values[at], scale)
+            | (byte_code(values[at + 1u], scale) << 8u)
+            | (byte_code(values[at + 2u], scale) << 16u)
+            | (byte_code(values[at + 3u], scale) << 24u);
+    }
+}
+
 @compute @workgroup_size(64)
 fn prepare(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let col = 64u * wg.x + lane;
@@ -30,22 +49,41 @@ fn prepare(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     }
     values[lane] = x;
     maxima[lane] = abs(x);
+    store_a8_group((wg.y * groups() + wg.x) * 17u, lane);
+}
+
+// Exact f32 std::f32::consts::LOG2_E, as used by silu_mul_split.
+const QWEN_LOG2E: f32 = 0x1.715476p0;
+
+// A decode row's gate/up halves are already rounded FP16 by the projection.
+@group(0) @binding(7) var<storage, read> gate_up: array<u32>;
+var<workgroup> rounded_silu: array<u32, 32>;
+
+@compute @workgroup_size(64)
+fn prepare_silu_m1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    if (lane < 32u) {
+        let word = wg.x * 32u + lane;
+        var packed = 0u;
+        let half_width = shape.k / 2u;
+        if (word < half_width) {
+            let gv = unpack2x16float(gate_up[word]);
+            let uv = unpack2x16float(gate_up[half_width + word]);
+            // Match silu_mul_split, including the FP16 rounding before A8
+            // observes the values. Do not quantize the unrounded SiLU result.
+            let sx = 1.0 / (1.0 + exp2(-gv.x * QWEN_LOG2E));
+            let sy = 1.0 / (1.0 + exp2(-gv.y * QWEN_LOG2E));
+            packed = pack2x16float(vec2<f32>(gv.x * sx * uv.x, gv.y * sy * uv.y));
+        }
+        rounded_silu[lane] = packed;
+    }
+    // Publish the actual half-word bits to other lanes. A direct
+    // unpack(pack(v)) can be folded to v by shader compilers.
     workgroupBarrier();
-    for (var step = 32u; step > 0u; step >>= 1u) {
-        if (lane < step) { maxima[lane] = max(maxima[lane], maxima[lane + step]); }
-        workgroupBarrier();
-    }
-    let a = (wg.y * groups() + wg.x) * 17u;
-    let mx = maxima[0];
-    let scale = select(max(mx / 127.0, 1.17549435e-38), 1.0, mx == 0.0);
-    if (lane == 0u) { a8[a] = bitcast<u32>(scale); }
-    if (lane < 16u) {
-        let at = 4u * lane;
-        a8[a + 1u + lane] = byte_code(values[at], scale)
-            | (byte_code(values[at + 1u], scale) << 8u)
-            | (byte_code(values[at + 2u], scale) << 16u)
-            | (byte_code(values[at + 3u], scale) << 24u);
-    }
+    let pair = unpack2x16float(rounded_silu[lane / 2u]);
+    let x = pair[lane & 1u];
+    values[lane] = x;
+    maxima[lane] = abs(x);
+    store_a8_group(wg.x * 17u, lane);
 }
 
 // Keep the builtin in a function so Metal lowering never duplicates packed

@@ -1,5 +1,5 @@
 use crate::quant::{self, PackedMatrix};
-use crate::quant_gpu::{ActivationGroups, QuantGpu};
+use crate::quant_gpu::{ActivationGroups, QuantGpu, SiluA8};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -1144,6 +1144,7 @@ pub struct WgpuTextDecoder {
     /// A validated W8A8 checkpoint; disjoint from the floating-point path.
     w8a8: bool,
     quant: Option<QuantGpu>,
+    silu_a8: Option<SiluA8>,
     pub scratch: Scratch,
 
     bg_final_rms: wgpu::BindGroup,
@@ -1612,6 +1613,11 @@ impl WgpuTextDecoder {
         let t_tail = std::time::Instant::now();
         let bg_final_rms = rms_bg(&scratch.h, &norm_buf, &scratch.final_norm);
         let vocab_tiles = bind_vocab(&gpu, &pipes, &cfg, &embed_table, &scratch, &norm_buf)?;
+        let silu_a8 = quant
+            .as_ref()
+            .zip(quant_workspace.as_ref())
+            .map(|(q, a)| q.bind_silu_m1(&gpu, a, &scratch.gate_up, inter))
+            .transpose()?;
         let bg_silu = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("silu"),
             layout: &pipes.silu.get_bind_group_layout(0),
@@ -1655,6 +1661,7 @@ impl WgpuTextDecoder {
             pipes: std::sync::Arc::new(pipes),
             w8a8,
             quant,
+            silu_a8,
             scratch,
             bg_final_rms,
             vocab_tiles,
@@ -1668,11 +1675,12 @@ impl WgpuTextDecoder {
         })
     }
 
-    /// Dispatches a single step issues at `cur_len` (the split-attention path
-    /// adds one merge dispatch per layer).
+    /// Dispatches of the default unmasked step at `cur_len`, without diagnostic
+    /// skips/duplicates. Split attention adds its merge dispatch per layer.
     pub fn dispatches_per_step(&self, cur_len: usize) -> usize {
-        let per_layer = if cur_len > GQA_SINGLE_CAP { 10 } else { 9 };
-        self.vocab_tiles.len() + self.cfg.num_hidden_layers * (per_layer + 6 * usize::from(self.w8a8)) + self.vocab_tiles.len() + 1
+        let per_layer = 7 + usize::from(cur_len > GQA_SINGLE_CAP)
+            + 6 * usize::from(self.w8a8) - usize::from(self.silu_a8.is_some());
+        2 * self.vocab_tiles.len() + self.cfg.num_hidden_layers * per_layer + 1
     }
 
     /// The device the decoder lives on — shared with the GPU audio tower.
@@ -1905,6 +1913,14 @@ impl WgpuTextDecoder {
         // read is `decode ms / token`, not the absolute decode time.
         let skip = std::env::var("QASR_SKIP").unwrap_or_default();
         let k = |name: &str| skip == name;
+        // Only fuse neighboring blocks that execute together. Batch block
+        // scheduling, diagnostic partial steps and standalone probes still
+        // use the split SiLU and A8 path.
+        let want_silu = want(LayerBlock::Silu);
+        let want_dp = want(LayerBlock::Dp);
+        let fused_silu = self.silu_a8.as_ref().filter(|_| {
+            want_silu && want_dp && !k("silu") && !k("dp") && !d("silu")
+        });
 
         if embed {
             self.encode_embed(cp);
@@ -1979,17 +1995,20 @@ impl WgpuTextDecoder {
                 cp.dispatch_workgroups(norm_grid(2 * cfg.intermediate_size), 1, 1);
             }
 
-            if want(LayerBlock::Silu) && !k("silu") {
+            if want_silu && !k("silu") && fused_silu.is_none() {
                 cp.set_pipeline(&self.pipes.silu);
                 cp.set_bind_group(0, &self.bg_silu, &[]);
                 cp.dispatch_workgroups(silu_grid.0, silu_grid.1, 1);
             }
-            if want(LayerBlock::Silu) && d("silu") {
+            if want_silu && d("silu") {
                 cp.dispatch_workgroups(silu_grid.0, silu_grid.1, 1);
             }
 
-            if want(LayerBlock::Dp) && !k("dp") {
-                if self.w8a8 {
+            if want_dp && !k("dp") {
+                if let Some(silu) = fused_silu {
+                    self.quant.as_ref().expect("W8A8 pipelines")
+                        .run_with_silu(cp, silu, &l.a8.as_ref().expect("W8A8 layer bindings")[3]);
+                } else if self.w8a8 {
                     self.run_w8a8(cp, l, 3);
                 } else {
                     if rpwr == 2 {
@@ -2002,7 +2021,7 @@ impl WgpuTextDecoder {
                     cp.dispatch_workgroups(gemv_grid(cfg.hidden_size) / rpwr as u32, 1, 1);
                 }
             }
-            if !self.w8a8 && want(LayerBlock::Dp) && d("dp") {
+            if !self.w8a8 && want_dp && d("dp") {
                 cp.dispatch_workgroups(gemv_grid(cfg.hidden_size), 1, 1);
             }
         }
@@ -2768,6 +2787,11 @@ impl WgpuTextDecoder {
         let embed_table = self.embed_table.clone();
         let bg_final_rms = rms_bg(&scratch.h, &norm_buf, &scratch.final_norm);
         let vocab_tiles = bind_vocab(&gpu, &pipes, &cfg, &embed_table, &scratch, &norm_buf)?;
+        let silu_a8 = quant
+            .as_ref()
+            .zip(quant_workspace.as_ref())
+            .map(|(q, a)| q.bind_silu_m1(&gpu, a, &scratch.gate_up, inter))
+            .transpose()?;
         let bg_silu = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("silu"),
             layout: &pipes.silu.get_bind_group_layout(0),
@@ -2814,6 +2838,7 @@ impl WgpuTextDecoder {
             pipes: self.pipes.clone(),
             w8a8: self.w8a8,
             quant,
+            silu_a8,
             scratch,
             bg_final_rms,
             vocab_tiles,

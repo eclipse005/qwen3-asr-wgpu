@@ -22,6 +22,7 @@ const PREFILL_STORAGE: u32 = ((PREFILL_M + PREFILL_N) * (GROUP + 4)) as u32;
 #[derive(Clone)]
 pub(crate) struct QuantGpu {
     prepare: wgpu::ComputePipeline,
+    prepare_silu: wgpu::ComputePipeline,
     dot: wgpu::ComputePipeline,
     dot_m1: Option<wgpu::ComputePipeline>,
     dot_prefill: Option<wgpu::ComputePipeline>,
@@ -44,10 +45,16 @@ pub(crate) struct ActivationGroups {
     product_grid: (u32, u32),
 }
 
+pub(crate) struct SiluA8 {
+    pack: wgpu::BindGroup,
+    groups: u32,
+}
+
 impl QuantGpu {
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         Ok(Self {
             prepare: gpu.pipeline("qwen.prepare_a8", SOURCE, "prepare", None)?,
+            prepare_silu: gpu.pipeline("qwen.prepare_silu_a8", SOURCE, "prepare_silu_m1", None)?,
             dot: gpu.pipeline("qwen.w8a8_dot", SOURCE, "product", None)?,
             dot_m1: (gpu.limits.max_compute_workgroup_storage_size >= DECODE_STORAGE)
                 .then(|| gpu.pipeline("qwen.w8a8_dot_m1", SOURCE, "product_m1", None))
@@ -170,10 +177,63 @@ impl QuantGpu {
         })
     }
 
+    pub(crate) fn bind_silu_m1(
+        &self,
+        gpu: &Gpu,
+        scratch: &wgpu::Buffer,
+        gate_up: &wgpu::Buffer,
+        k: usize,
+    ) -> Result<SiluA8> {
+        let groups = k.div_ceil(GROUP);
+        ensure!(
+            k > 0 && k % 2 == 0
+                && k <= u32::MAX as usize
+                && groups <= gpu.limits.max_compute_workgroups_per_dimension as usize
+                && groups as u64 * 68 <= scratch.size()
+                && k as u64 * 4 <= gate_up.size(),
+            "unsupported W8A8 fused SiLU shape {k}"
+        );
+        let u = gpu.uniform("qwen.silu_a8_shape", 16);
+        gpu.upload(
+            &u,
+            bytemuck::bytes_of(&Shape { m: 1, n: 0, k: k as u32, residual: 0 }),
+        );
+        let pack = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qwen.silu_a8"),
+            layout: &self.prepare_silu.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 1, resource: scratch.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: u.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: gate_up.as_entire_binding() },
+            ],
+        });
+        Ok(SiluA8 { pack, groups: groups as u32 })
+    }
+
+    fn run_silu(&self, cp: &mut wgpu::ComputePass<'_>, b: &SiluA8) {
+        cp.set_pipeline(&self.prepare_silu);
+        cp.set_bind_group(0, &b.pack, &[]);
+        cp.dispatch_workgroups(b.groups, 1, 1);
+    }
+
     pub(crate) fn run(&self, cp: &mut wgpu::ComputePass<'_>, b: &ActivationGroups) {
         cp.set_pipeline(&self.prepare);
         cp.set_bind_group(0, &b.pack, &[]);
         cp.dispatch_workgroups(b.pack_grid.0, b.pack_grid.1, 1);
+        self.project(cp, b);
+    }
+
+    pub(crate) fn run_with_silu(
+        &self,
+        cp: &mut wgpu::ComputePass<'_>,
+        silu: &SiluA8,
+        b: &ActivationGroups,
+    ) {
+        self.run_silu(cp, silu);
+        self.project(cp, b);
+    }
+
+    fn project(&self, cp: &mut wgpu::ComputePass<'_>, b: &ActivationGroups) {
         cp.set_pipeline(&b.product_pipeline);
         cp.set_bind_group(0, &b.product, &[]);
         cp.dispatch_workgroups(b.product_grid.0, b.product_grid.1, 1);
@@ -226,11 +286,83 @@ mod tests {
         // dimensions, a long prompt and a full-width down projection.
         verify_projection(&g, &q, &serial, 66, 131, &[15, 16, 31, 32, 33, 1185])?;
         verify_projection(&g, &q, &serial, 128, 6144, &[35])?;
+        for k in [2, 64, 66, 3072, 6144] {
+            verify_silu_a8(&g, &q, k)?;
+        }
         eprintln!(
-            "W8A8 real shader numeric comparison passed on {} (tiled prefill: {})",
+            "W8A8 real shader numeric comparison passed on {} (tiled prefill: {}; fused SiLU+A8: byte-identical)",
             g.describe(),
             q.dot_prefill.is_some()
         );
+        Ok(())
+    }
+
+    fn verify_silu_a8(g: &Gpu, q: &QuantGpu, k: usize) -> Result<()> {
+        let gate_up = g.storage("f16 gate and up", k as u64 * 4);
+        let input: Vec<_> = (0..2 * k)
+            .map(|i| {
+                let v = ((i * 8317 % 11399) as f32 - 5699.) / 269.;
+                // Exercise an all-zero scale group and both signs, with
+                // half rounding, subnormal values and a partial K64 group.
+                let x = if k > 64 && i < 64 { 0.0 } else if i % 17 == 0 { v * 1.0e-6 } else { v };
+                f16::from_f32(x)
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        g.upload(&gate_up, &input);
+        let a8 = QuantGpu::workspace(g, 1, k)?;
+        let fused = q.bind_silu_m1(g, &a8, &gate_up, k)?;
+        let activated = g.storage("f16 activated", k as u64 * 2);
+        let u_silu = g.uniform("silu cfg", 16);
+        let words = (k / 2) as u32;
+        let grid = words.div_ceil(256);
+        g.upload(&u_silu, bytemuck::cast_slice(&[words, words, grid, 0]));
+        let silu = g.pipeline("silu baseline", &crate::shaders::silu_mul_split(k), "silu_mul_split", None)?;
+        let silu_bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("silu baseline"),
+            layout: &silu.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: gate_up.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: activated.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: u_silu.as_entire_binding() },
+            ],
+        });
+        let u = g.uniform("quant cfg", 16);
+        g.upload(&u, bytemuck::bytes_of(&Shape { m: 1, n: 0, k: k as u32, residual: 0 }));
+        let pack = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quant baseline"),
+            layout: &q.prepare.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: activated.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: a8.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: u.as_entire_binding() },
+            ],
+        });
+        let run = |combined| -> Result<Vec<u8>> {
+            let mut e = g.device.create_command_encoder(&Default::default());
+            // Clear so a missing fused write cannot pass by inheriting bytes.
+            e.clear_buffer(&a8, 0, None);
+            {
+                let mut cp = e.begin_compute_pass(&Default::default());
+                if combined {
+                    q.run_silu(&mut cp, &fused);
+                } else {
+                    cp.set_pipeline(&silu);
+                    cp.set_bind_group(0, &silu_bg, &[]);
+                    cp.dispatch_workgroups(grid, 1, 1);
+                    cp.set_pipeline(&q.prepare);
+                    cp.set_bind_group(0, &pack, &[]);
+                    cp.dispatch_workgroups(fused.groups, 1, 1);
+                }
+            }
+            g.queue.submit([e.finish()]);
+            g.readback(&a8, a8.size())
+        };
+        let baseline = run(false)?;
+        let fused = run(true)?;
+        ensure!(baseline == fused, "fused SiLU+A8 differs at k={k}: {:x?} vs {:x?}",
+            &baseline[..8], &fused[..8]);
+
         Ok(())
     }
 
