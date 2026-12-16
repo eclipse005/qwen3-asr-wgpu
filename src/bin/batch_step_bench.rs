@@ -7,7 +7,7 @@
 //! * `interleaved` -- [`WgpuTextDecoder::step_batch`]: all slots' dispatches in
 //!   one submit, weight read once per slot.
 //! * `fused` -- [`BatchProjections`]: one dispatch per projection reads the
-//!   weight once for every slot.
+//!   weight once for every slot (floating-point weights and binding arrays only).
 //!
 //! Every arm must produce the identical token stream; the bench bails if not.
 //!
@@ -67,9 +67,13 @@ fn main() -> Result<()> {
     for n in batches {
         let mut serial: Vec<WgpuTextDecoder> = (0..n).map(|_| base.fork()).collect::<Result<_>>()?;
         let mut inter: Vec<WgpuTextDecoder> = (0..n).map(|_| base.fork()).collect::<Result<_>>()?;
-        let mut fused: Vec<WgpuTextDecoder> = (0..n)
-            .map(|_| base.fork_capped(SEED_TOKENS + steps + 8))
-            .collect::<Result<_>>()?;
+        let mut fused: Vec<WgpuTextDecoder> = if BatchProjections::is_supported(&base, n) {
+            (0..n)
+                .map(|_| base.fork_capped(SEED_TOKENS + steps + 8))
+                .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
         let mut first = Vec::with_capacity(n);
         for d in serial.iter_mut().chain(inter.iter_mut()).chain(fused.iter_mut()) {
             d.ensure_capacity(SEED_TOKENS + steps + 8);
@@ -117,13 +121,13 @@ fn main() -> Result<()> {
         }
         let inter_s = t1.elapsed().as_secs_f64();
 
-        // ── arm C: fused projections (b >= 2 only) ──
-        let mut tok_f: Vec<Vec<i32>> = vec![Vec::with_capacity(steps + 1); n];
-        for i in 0..n {
-            fused[i].set_input_token(first[i]);
-            tok_f[i].push(first[i]);
-        }
-        let fused_s = if n >= 2 {
+        // ── arm C: fused projections, when the format and device support them ──
+        let mut tok_f: Vec<Vec<i32>> = vec![Vec::with_capacity(steps + 1); fused.len()];
+        let fused_s = if !fused.is_empty() {
+            for (i, slot) in fused.iter().enumerate() {
+                slot.set_input_token(first[i]);
+                tok_f[i].push(first[i]);
+            }
             let proj = BatchProjections::new(&fused)?;
             let t2 = Instant::now();
             for _ in 0..steps {

@@ -2151,7 +2151,7 @@ impl Inner {
         ev: &mut dyn BatchEvents,
         items: &mut Outcomes,
     ) -> Attempt {
-        use crate::decoder::{BatchProjections, WgpuTextDecoder};
+        use crate::decoder::{BatchProjectionSupport, BatchProjections, WgpuTextDecoder};
         let nslots = width.min(run.len());
         let cap = run
             .iter()
@@ -2209,23 +2209,33 @@ impl Inner {
         if active.iter().any(Option::is_some) {
             // Built once for the whole run: the slots keep their buffers for the
             // entire job, so their bind groups stay valid across admissions.
-            let can_batch_decode = slots.len() >= 2 && slots[0].gpu.supports_binding_array();
-            let proj = if can_batch_decode {
-                match BatchProjections::new(&slots) {
+            let proj = match BatchProjections::support(&slots[0], nslots) {
+                BatchProjectionSupport::Available => match BatchProjections::new(&slots) {
                     Ok(p) => Some(p),
                     Err(e) => {
                         t.decode += t0.elapsed();
                         return Attempt::Failed(e);
                     }
+                },
+                BatchProjectionSupport::TooFewSlots => None,
+                BatchProjectionSupport::TooManySlots => {
+                    t.decode += t0.elapsed();
+                    return Attempt::Failed(anyhow::anyhow!(
+                        "batch decode fits at most {} slots; use a smaller --batch",
+                        crate::decoder::MAX_BATCH
+                    ));
                 }
-            } else {
-                if slots.len() >= 2 {
+                BatchProjectionSupport::QuantizedWeights => {
+                    eprintln!("[batch] W8 weights: using the per-slot W8 decode step");
+                    None
+                }
+                BatchProjectionSupport::NoBindingArrays => {
                     eprintln!(
                         "[batch] wgpu_binding_array unavailable (or QASR_BINDING_ARRAY=0); \
-                         falling back to per-slot decode step (encode/prefill batching stays active)"
+                         falling back to per-slot decode step"
                     );
+                    None
                 }
-                None
             };
             loop {
                 if ev.should_stop() {

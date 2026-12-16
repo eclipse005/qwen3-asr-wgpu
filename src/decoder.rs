@@ -3250,25 +3250,62 @@ fn batch_subgroup_mode(gpu: &Gpu) -> SubgroupMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchProjectionSupport {
+    Available,
+    TooFewSlots,
+    TooManySlots,
+    QuantizedWeights,
+    NoBindingArrays,
+}
+
+fn batch_projection_support(
+    width: usize,
+    int8: bool,
+    binding_arrays: bool,
+) -> BatchProjectionSupport {
+    use BatchProjectionSupport::*;
+    match width {
+        0..=1 => TooFewSlots,
+        _ if int8 => QuantizedWeights,
+        _ if !binding_arrays => NoBindingArrays,
+        _ if width > MAX_BATCH => TooManySlots,
+        _ => Available,
+    }
+}
+
 impl BatchProjections {
+    pub(crate) fn support(base: &WgpuTextDecoder, width: usize) -> BatchProjectionSupport {
+        batch_projection_support(width, base.int8, base.gpu.supports_binding_array())
+    }
+
+    /// Whether the fused floating-point projection kernels can be used for this
+    /// decoder and slot count. Other layouts use the normal per-slot step.
+    pub fn is_supported(base: &WgpuTextDecoder, width: usize) -> bool {
+        Self::support(base, width) == BatchProjectionSupport::Available
+    }
+
     /// Build the batched dispatches for `slots`.
     ///
     /// Every slot must be a [`WgpuTextDecoder::fork`] of the same decoder; the
     /// weight buffers are read from slot 0 because a fork aliases them.
     pub fn new(slots: &[WgpuTextDecoder]) -> Result<Self> {
         let batch = slots.len();
-        anyhow::ensure!(batch >= 2, "BatchProjections needs two or more slots");
+        let base = slots.first().context("BatchProjections needs two or more slots")?;
+        let support = Self::support(base, batch);
         anyhow::ensure!(
-            batch <= MAX_BATCH,
-            "batch decode fits at most {MAX_BATCH} slots; use a smaller --batch"
+            support == BatchProjectionSupport::Available,
+            "fused batch projections unavailable: {support:?}"
         );
-        let base = &slots[0];
+        // Slots are expected to be forks of one decoder, but never accept I8
+        // bytes at this floating-point-only entry point, even in a mixed pool.
+        anyhow::ensure!(
+            slots.iter().all(|slot| !slot.int8),
+            "fused batch projections require floating-point weights in every slot"
+        );
+
         let gpu = &base.gpu;
         let sg_mode = batch_subgroup_mode(gpu);
-        anyhow::ensure!(
-            gpu.supports_binding_array(),
-            "BatchProjections requires wgpu_binding_array support"
-        );
         let cfg = &base.cfg;
         let hs = cfg.hidden_size;
         let q_dim = cfg.q_dim();
@@ -5606,5 +5643,32 @@ impl WgpuTextDecoder {
         let tok = self.read_token()?;
         self.pos = kv_start + s;
         Ok(tok)
+    }
+}
+
+#[cfg(test)]
+mod batch_projection_tests {
+    use super::{batch_projection_support, BatchProjectionSupport::*, MAX_BATCH};
+
+    #[test]
+    fn fused_batch_projections_require_float_weights_binding_arrays_and_supported_width() {
+        for int8 in [false, true] {
+            for binding_arrays in [false, true] {
+                for width in [0, 1, 2, 4, MAX_BATCH, MAX_BATCH + 1] {
+                    assert_eq!(
+                        batch_projection_support(width, int8, binding_arrays) == Available,
+                        !int8 && binding_arrays && (2..=MAX_BATCH).contains(&width),
+                        "width={width}, int8={int8}, binding_arrays={binding_arrays}"
+                    );
+                }
+            }
+        }
+        assert_eq!(batch_projection_support(2, true, true), QuantizedWeights);
+        assert_eq!(batch_projection_support(2, false, false), NoBindingArrays);
+        assert_eq!(batch_projection_support(1, false, true), TooFewSlots);
+        assert_eq!(
+            batch_projection_support(MAX_BATCH + 1, false, true),
+            TooManySlots
+        );
     }
 }
