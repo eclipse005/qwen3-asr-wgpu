@@ -352,6 +352,14 @@ pub fn run(args: Vec<String>) -> Result<()> {
     );
 
     let batch: usize = arg(&args, "--batch").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let segment_sec: f32 = arg(&args, "--segment-sec")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let search_sec: f32 = arg(&args, "--search-sec")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5.0);
+    let compact_silence = flag(&args, "--compact-silence");
+    let past_text = flag(&args, "--past-text");
     let out_path = arg(&args, "--out").map(PathBuf::from);
     let jsonl = arg(&args, "--out-format").map(|f| f.eq_ignore_ascii_case("jsonl")).unwrap_or(false);
     let want_compare = flag(&args, "--compare");
@@ -395,10 +403,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
             out_path.as_deref(), jsonl,
         );
     }
-    if batch > 1 || want_compare {
+    if (batch > 1 || want_compare) && segment_sec <= 0.0 {
         eprintln!(
             "{}",
-            "note: --batch/--compare need a list (two or more --wav, or --manifest); running the single-file path"
+            "note: --batch/--compare need a list (two or more --wav, or --manifest) or --segment-sec; running the single-file path"
         );
     }
     let mut opts = TranscribeOptions::default().with_max_new_tokens(max_new);
@@ -496,6 +504,20 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let r = sess.flush()?;
         eprintln!();
         r
+    } else if segment_sec > 0.0 || compact_silence || past_text {
+        let seg = qwen3_asr_wgpu::SegmentOptions {
+            target_sec: segment_sec,
+            search_sec,
+            compact_silence,
+            past_text_conditioning: past_text,
+            ..qwen3_asr_wgpu::SegmentOptions::default()
+        };
+        asr.transcribe_segmented(
+            wav.to_str().ok_or_else(|| anyhow::anyhow!("non-utf8 wav path"))?,
+            opts.clone(),
+            seg,
+            batch.max(1),
+        )?
     } else {
         diagnostics::transcribe_with_dump(&asr, &wav, &opts, dump.as_deref(), compare_enc)?
     };

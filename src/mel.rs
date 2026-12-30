@@ -3,10 +3,6 @@ use rustfft::{num_complex::Complex, FftPlanner};
 
 pub(crate) const MEL_SAMPLE_RATE: u32 = 16000;
 
-/// Input samples handed to `soxr_process` per call.  Large enough that the
-/// per-call overhead is irrelevant, small enough that soxr's DFT stage working
-/// set stays in cache -- see `resample_soxr` for what an unbounded call costs.
-const SOXR_BLOCK: usize = 16384;
 pub(crate) const N_FFT: usize = 400;
 pub(crate) const HOP_LENGTH: usize = 160;
 
@@ -295,8 +291,8 @@ mod tests {
     fn test_resample_44100_to_16000_length() {
         let n = 44100usize;
         let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.01).sin()).collect();
-        let y = resample_soxr(&x, 44100, 16000).unwrap();
-        let expected = (n as f64 * 16000.0 / 44100.0).ceil() as usize;
+        let y = crate::resample::resample(&x, 44100, 16000).unwrap();
+        let expected = (n as u64 * 16000 / 44100) as usize;
         assert_eq!(y.len(), expected);
         assert!(y.iter().all(|v| v.is_finite()));
         assert!(y.iter().any(|v| *v != 0.0));
@@ -408,7 +404,7 @@ pub fn load_audio_wav(
 fn load_audio_wav_impl(path: &std::path::Path, target_sr: u32) -> anyhow::Result<Vec<f32>> {
     // The frontend is inside the RTFx clock, so it gets its own attribution when
     // `QASR_FRONTEND_TRACE=1`: reading, mixing and resampling are three different
-    // problems and only one of them is a policy decision (see `resample_soxr`).
+    // stages. Resampling is pure Rust (`crate::resample`).
     let trace = || std::env::var("QASR_FRONTEND_TRACE").is_ok_and(|v| v != "0");
     let t_all = std::time::Instant::now();
     let reader = hound::WavReader::open(path)?;
@@ -496,10 +492,10 @@ fn load_audio_wav_impl(path: &std::path::Path, target_sr: u32) -> anyhow::Result
         }
         return Ok(mono);
     }
-    let out = resample_soxr(&mono, sr, target_sr)?;
+    let out = crate::resample::resample(&mono, sr, target_sr)?;
     if trace() {
         eprintln!(
-            "[frontend] {} {sr} Hz x{channels} -> {target_sr}: open {:.1} ms / read {:.1} ms / mono {:.1} ms / soxr {:.1} ms ({} -> {} samples)",
+            "[frontend] {} {sr} Hz x{channels} -> {target_sr}: open {:.1} ms / read {:.1} ms / mono {:.1} ms / resample {:.1} ms ({} -> {} samples)",
             path.display(),
             t_open.as_secs_f64() * 1e3,
             (t_read - t_open).as_secs_f64() * 1e3,
@@ -512,159 +508,3 @@ fn load_audio_wav_impl(path: &std::path::Path, target_sr: u32) -> anyhow::Result
     Ok(out)
 }
 
-fn resample_soxr(mono: &[f32], sr: u32, target_sr: u32) -> anyhow::Result<Vec<f32>> {
-    use std::ffi::CStr;
-    use std::os::raw::{c_char, c_uint, c_ulong, c_void};
-
-    #[repr(C)]
-    struct SoxrQualitySpec {
-        precision: f64,
-        phase_response: f64,
-        passband_end: f64,
-        stopband_begin: f64,
-        e: *mut c_void,
-        flags: c_ulong,
-    }
-
-    #[repr(C)]
-    struct SoxrRuntimeSpec {
-        log2_min_dft_size: c_uint,
-        log2_large_dft_size: c_uint,
-        coef_size_kbytes: c_uint,
-        num_threads: c_uint,
-        e: *mut c_void,
-        flags: c_ulong,
-    }
-
-    type SoxrT = *mut c_void;
-    type SoxrErrorT = *const c_char;
-
-    const SOXR_HQ: c_ulong = 4;
-
-    unsafe extern "C" {
-        fn soxr_quality_spec(recipe: c_ulong, flags: c_ulong) -> SoxrQualitySpec;
-        fn soxr_runtime_spec(num_threads: c_uint) -> SoxrRuntimeSpec;
-        fn soxr_create(
-            input_rate: f64,
-            output_rate: f64,
-            num_channels: c_uint,
-            err: *mut SoxrErrorT,
-            io_spec: *const c_void,
-            quality_spec: *const SoxrQualitySpec,
-            runtime_spec: *const SoxrRuntimeSpec,
-        ) -> SoxrT;
-        fn soxr_process(
-            resampler: SoxrT,
-            in_: *const c_void,
-            ilen: usize,
-            idone: *mut usize,
-            out: *mut c_void,
-            olen: usize,
-            odone: *mut usize,
-        ) -> SoxrErrorT;
-        fn soxr_delete(resampler: SoxrT);
-    }
-
-    fn soxr_err(err: SoxrErrorT) -> anyhow::Result<()> {
-        if err.is_null() {
-            return Ok(());
-        }
-        let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy();
-        anyhow::bail!("soxr: {msg}")
-    }
-
-    let expected = (mono.len() as f64 * target_sr as f64 / sr as f64).ceil() as usize;
-    let q = unsafe { soxr_quality_spec(SOXR_HQ, 0) };
-    let rt = unsafe { soxr_runtime_spec(1) };
-    let mut err: SoxrErrorT = std::ptr::null();
-    let soxr = unsafe {
-        soxr_create(
-            sr as f64,
-            target_sr as f64,
-            1,
-            &mut err,
-            std::ptr::null(),
-            &q,
-            &rt,
-        )
-    };
-    soxr_err(err)?;
-    anyhow::ensure!(!soxr.is_null(), "soxr_create returned null");
-
-    // soxr's `soxr_i_for_o` turns the requested *output* length back into an
-    // input length, so handing it `expected + 8192` ask-for-everything makes it
-    // absorb the whole clip into its stage fifos before producing anything: the
-    // DFT stage's working set then blows out of cache and the same arithmetic
-    // runs ~80x slower (measured 1598 ms vs 19 ms on the 176 s fixture, and
-    // `soxr_process` is a streaming API, so the split is not supposed to -- and
-    // does not -- change the bytes).  Feeding it bounded blocks keeps the stage
-    // working set resident.  Verified byte-identical against the one-shot path on
-    // all three resampled fixtures (`--dump` wave16k.f32, MD5).
-    let block = std::env::var("QASR_SOXR_BLOCK")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(SOXR_BLOCK);
-    let mut out = vec![0.0f32; expected + 8192 + block.min(1 << 20)];
-    let mut in_off = 0usize;
-    let mut written = 0usize;
-    let result = (|| -> anyhow::Result<Vec<f32>> {
-        while in_off < mono.len() {
-            let mut idone = 0usize;
-            let mut odone = 0usize;
-            let remain_out = out.len() - written;
-            anyhow::ensure!(remain_out > 0, "soxr output overflow");
-            let want_in = (mono.len() - in_off).min(block);
-            let err = unsafe {
-                soxr_process(
-                    soxr,
-                    mono[in_off..].as_ptr().cast(),
-                    want_in,
-                    &mut idone,
-                    out[written..].as_mut_ptr().cast(),
-                    remain_out,
-                    &mut odone,
-                )
-            };
-            soxr_err(err)?;
-            if idone == 0 && odone == 0 {
-                anyhow::bail!("soxr made no progress");
-            }
-            in_off += idone;
-            written += odone;
-        }
-        loop {
-            let remain_out = out.len() - written;
-            if remain_out == 0 {
-                break;
-            }
-            let mut idone = 0usize;
-            let mut odone = 0usize;
-            let err = unsafe {
-                soxr_process(
-                    soxr,
-                    std::ptr::null(),
-                    0,
-                    &mut idone,
-                    out[written..].as_mut_ptr().cast(),
-                    remain_out,
-                    &mut odone,
-                )
-            };
-            soxr_err(err)?;
-            if odone == 0 {
-                break;
-            }
-            written += odone;
-        }
-        out.truncate(written);
-        if out.len() > expected {
-            out.truncate(expected);
-        } else if out.len() < expected {
-            out.resize(expected, 0.0);
-        }
-        Ok(out)
-    })();
-    unsafe { soxr_delete(soxr) };
-    result
-}

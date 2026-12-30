@@ -607,6 +607,37 @@ impl AsrInference {
         Ok(with_forced_language(r, forced))
     }
 
+    /// Transcribe a WAV file using built-in pure-Rust energy-based offline
+    /// segmentation (no external VAD). Segments are decoded together via
+    /// `batch` slots (when `batch > 1` on GPU) and joined in order.
+    pub fn transcribe_segmented(
+        &self,
+        audio_path: &str,
+        opts: TranscribeOptions,
+        seg: crate::segment::SegmentOptions,
+        batch: usize,
+    ) -> crate::Result<TranscribeResult> {
+        let forced = check_options(&opts)?;
+        let samples = load_audio_wav(audio_path, MEL_SAMPLE_RATE)?;
+        let mut guard = self.lock()?;
+        let r = guard.transcribe_samples_segmented_inner(&samples, &opts, seg, batch)?;
+        Ok(with_forced_language(r, forced))
+    }
+
+    /// [`Self::transcribe_segmented`] from 16 kHz mono samples already in memory.
+    pub fn transcribe_samples_segmented(
+        &self,
+        samples: &[f32],
+        opts: TranscribeOptions,
+        seg: crate::segment::SegmentOptions,
+        batch: usize,
+    ) -> crate::Result<TranscribeResult> {
+        let forced = check_options(&opts)?;
+        let mut guard = self.lock()?;
+        let r = guard.transcribe_samples_segmented_inner(samples, &opts, seg, batch)?;
+        Ok(with_forced_language(r, forced))
+    }
+
     /// [`Self::transcribe`] with `on_token` called once per generated token.
     ///
     /// The callback is host-side only: the token stream, and therefore the final
@@ -1823,6 +1854,203 @@ impl Inner {
         self.transcribe_samples_impl_stream(samples, max_new_tokens, dump_dir, compare_enc, opts, None)
     }
 
+    fn transcribe_samples_segmented_inner(
+        &mut self,
+        samples: &[f32],
+        opts: &TranscribeOptions,
+        seg: crate::segment::SegmentOptions,
+        batch: usize,
+    ) -> crate::Result<TranscribeResult> {
+        let compacted = if seg.compact_silence {
+            Some(crate::segment::compact_silence(samples, MEL_SAMPLE_RATE))
+        } else {
+            None
+        };
+        let audio = compacted.as_deref().unwrap_or(samples);
+        let ranges = crate::segment::split_audio_energy(audio, MEL_SAMPLE_RATE, seg);
+        if ranges.is_empty() {
+            return Ok(TranscribeResult {
+                text: String::new(),
+                language: String::new(),
+                raw_output: String::new(),
+                stop_reason: StopReason::Eos,
+            });
+        }
+        if ranges.len() == 1 && ranges[0].start == 0 && ranges[0].end == audio.len() {
+            return self
+                .transcribe_samples_impl(audio, opts.max_new_tokens, None, false, opts)
+                .map_err(crate::AsrError::Inference);
+        }
+
+        let min_samples = (seg.min_sec.max(0.0) as f64 * MEL_SAMPLE_RATE as f64).round() as usize;
+        let lang = opts
+            .forced_language()
+            .map_err(|e| crate::AsrError::InvalidOptions(e.to_string()))?;
+
+        let mut mels = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            let slice = &audio[range.clone()];
+            let padded = crate::segment::pad_min_samples(slice, min_samples);
+            let input = padded.as_deref().unwrap_or(slice);
+            let mel = self.mel.extract(input).map_err(crate::AsrError::Inference)?;
+            mels.push(mel);
+        }
+        let embeds = self
+            .run_encoder_batch(&mels, &mut ())
+            .map_err(crate::AsrError::Inference)?
+            .ok_or(crate::AsrError::Cancelled)?;
+
+        if seg.past_text_conditioning {
+            return self
+                .decode_segments_conditioned(&ranges, &embeds, opts)
+                .map_err(crate::AsrError::Inference);
+        }
+
+        let specs: Vec<AudioSpec> = ranges
+            .iter()
+            .map(|_| AudioSpec {
+                audio: std::path::PathBuf::new(),
+                language: lang.clone(),
+                context: opts.context.clone(),
+                max_new_tokens: opts.max_new_tokens,
+            })
+            .collect();
+        let work: Vec<Work> = embeds
+            .into_iter()
+            .enumerate()
+            .map(|(orig, embeds)| Work {
+                orig,
+                embeds,
+                lang: lang.clone(),
+            })
+            .collect();
+        let mut t = BatchTimings::default();
+        let mut items = Outcomes::new(&specs);
+        self.decode_batch_embeds(&work, &specs, opts, batch.max(1), &mut t, &mut (), &mut items);
+        let outcomes = items.finish(&mut ());
+
+        let mut texts = Vec::with_capacity(outcomes.len());
+        let mut raws = Vec::with_capacity(outcomes.len());
+        let mut detected_lang = String::new();
+        let mut stop_reason = StopReason::Eos;
+        for outcome in outcomes {
+            let r = outcome.result?;
+            if detected_lang.is_empty() && !r.language.is_empty() {
+                detected_lang = r.language;
+            }
+            if matches!(r.stop_reason, StopReason::MaxTokens) {
+                stop_reason = StopReason::MaxTokens;
+            }
+            texts.push(r.text);
+            raws.push(r.raw_output);
+        }
+        Ok(TranscribeResult {
+            text: crate::segment::join_segments(&texts),
+            language: detected_lang,
+            raw_output: raws.join("\n"),
+            stop_reason,
+        })
+    }
+
+    /// Sequential segmented decode with quickasr-style `past_text` conditioning,
+    /// automatic unconditioned retry on collapse/drift, and permanent disable
+    /// after two collapses.
+    fn decode_segments_conditioned(
+        &mut self,
+        ranges: &[std::ops::Range<usize>],
+        embeds: &[Vec<f32>],
+        opts: &TranscribeOptions,
+    ) -> Result<TranscribeResult> {
+        let mut full_text = String::new();
+        let mut raws = Vec::with_capacity(ranges.len());
+        let mut detected_lang = String::new();
+        let mut stop_reason = StopReason::Eos;
+        let mut use_conditioning = true;
+        let mut collapses = 0usize;
+
+        for (range, seg_embeds) in ranges.iter().zip(embeds.iter()) {
+            let core_samples = range.end - range.start;
+            let prefix_ids: Option<Vec<i64>> = if use_conditioning && !full_text.is_empty() {
+                self.tokenizer.encode(full_text.as_str(), false).ok().map(|enc| {
+                    let mut ids: Vec<i64> = enc.get_ids().iter().map(|&id| id as i64).collect();
+                    // Keep the conditioning prefix bounded so very long files stay within max_seq.
+                    let max_past = self.decoder.max_seq() / 4;
+                    if ids.len() > max_past && max_past > 0 {
+                        ids.drain(..ids.len() - max_past);
+                    }
+                    if !ids.is_empty() {
+                        ids.push(prompt::ASR_TEXT_SEP_TOKEN_ID as i64);
+                    }
+                    ids
+                })
+            } else {
+                None
+            };
+            let prefix_slice = prefix_ids.as_deref().filter(|ids| !ids.is_empty());
+
+            let mut gen = self.generate_from_embeds_with_prefix(
+                seg_embeds,
+                opts.max_new_tokens,
+                opts,
+                prefix_slice,
+                None,
+            )?;
+            let mut res = prompt::decode_result(&self.tokenizer, &gen.ids, gen.stop_reason)?;
+
+            if prefix_slice.is_some()
+                && crate::segment::should_retry_unconditioned_segment(
+                    &full_text,
+                    res.text.trim(),
+                    core_samples,
+                    MEL_SAMPLE_RATE,
+                    gen.ids.len(),
+                )
+            {
+                collapses += 1;
+                eprintln!(
+                    "[segment] retrying segment without past_text conditioning (collapse #{collapses})"
+                );
+                gen = self.generate_from_embeds_with_prefix(
+                    seg_embeds,
+                    opts.max_new_tokens,
+                    opts,
+                    None,
+                    None,
+                )?;
+                res = prompt::decode_result(&self.tokenizer, &gen.ids, gen.stop_reason)?;
+                if collapses >= 2 {
+                    use_conditioning = false;
+                    eprintln!(
+                        "[segment] disabling past_text conditioning after {collapses} collapses"
+                    );
+                }
+            }
+
+            if detected_lang.is_empty() && !res.language.is_empty() {
+                detected_lang = res.language;
+            }
+            if matches!(res.stop_reason, StopReason::MaxTokens) {
+                stop_reason = StopReason::MaxTokens;
+            }
+            raws.push(res.raw_output);
+            let piece = res.text.trim();
+            if !piece.is_empty() {
+                full_text = if full_text.is_empty() {
+                    piece.to_string()
+                } else {
+                    crate::segment::join_segments(&[full_text, piece.to_string()])
+                };
+            }
+        }
+
+        Ok(TranscribeResult {
+            text: full_text,
+            language: detected_lang,
+            raw_output: raws.join("\n"),
+            stop_reason,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn transcribe_samples_impl_stream(
         &mut self,
@@ -2311,6 +2539,17 @@ impl Inner {
         audio_embeds: &[f32],
         max_new_tokens: usize,
         opts: &TranscribeOptions,
+        stream: Option<&mut dyn FnMut(StreamToken)>,
+    ) -> Result<Generation> {
+        self.generate_from_embeds_with_prefix(audio_embeds, max_new_tokens, opts, None, stream)
+    }
+
+    pub(crate) fn generate_from_embeds_with_prefix(
+        &mut self,
+        audio_embeds: &[f32],
+        max_new_tokens: usize,
+        opts: &TranscribeOptions,
+        prefix_ids: Option<&[i64]>,
         mut stream: Option<&mut dyn FnMut(StreamToken)>,
     ) -> Result<Generation> {
         let hs = self.config.thinker_config.text_config.hidden_size;
@@ -2324,7 +2563,7 @@ impl Inner {
             nat,
             language.as_deref(),
             &opts.context,
-            None,
+            prefix_ids,
         )?;
         let seq_len = input_ids.len();
         let mut profile = if decode_profile::requested() {

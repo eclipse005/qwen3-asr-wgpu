@@ -32,7 +32,7 @@ bytes = "1.11"
 safetensors = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokenizers = { version = "0.22", features = ["onig"] }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 hound = "3"
 rustfft = "6"
 gemm = "0.18"
@@ -46,9 +46,6 @@ reqwest = { version = "0.12", features = ["blocking"], optional = true }
 # Off by default: it pulls in reqwest and TLS, and a local checkpoint needs
 # neither.
 hub = ["dep:reqwest"]
-
-[build-dependencies]
-cmake = "0.1"
 
 [profile.release]
 debug = false

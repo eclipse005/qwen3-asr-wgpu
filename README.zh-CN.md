@@ -100,7 +100,10 @@ transcribe --model ./Qwen3-ASR-1.7B-hf --manifest items.jsonl --batch 16 \
            --out texts.jsonl --out-format jsonl                            # manifest
 ```
 
-上游已经用 VAD 分好段（FireRedVAD：60 s 目标块、静音中点切、单段上限 3 分钟）时用后两种。
+长音频可直接用内置的纯 Rust 能量分段（移植自 quickasr 方案，无需外置 VAD）：
+`transcribe --model ./Qwen3-ASR-1.7B-hf --wav long.wav --segment-sec 60 --search-sec 5 --batch 8`；
+另提供可选的 `--compact-silence`（长静音压缩，保留前 600 ms 停顿）和 `--past-text`（上一段文本条件化 + 坍缩自动重试与 2 次后熔断，顺序解码）。
+如果上游已经自行切好段，也可以用后两种列表 / manifest 入口。
 **`--batch N` 指同时解码几段**：默认 1 走逐段路径；`N>1` 时每一步的权重只读一次、喂给 N 段，
 显存随 N 线性增长（每段一份 KV）。
 

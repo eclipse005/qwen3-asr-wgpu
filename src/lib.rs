@@ -41,6 +41,7 @@
 
 mod backend;
 mod error;
+mod resample;
 mod stream;
 mod streaming;
 #[cfg(feature = "hub")]
@@ -66,6 +67,7 @@ pub mod quant;
 mod quant_gpu;
 mod decode_profile;
 mod qwen_tokenizer;
+pub mod segment;
 pub mod shaders;
 pub mod weights;
 
@@ -79,5 +81,6 @@ pub use inference::{
 pub use mel::load_audio_wav;
 pub use processor::{AsrTranscription, Decoded, ReturnFormat, TranscriptionRequest};
 pub use prompt::{StopReason, TranscribeResult};
+pub use segment::{split_audio_energy, SegmentOptions};
 pub use streaming::AsrBufferedSession;
 pub use stream::{AsrStreamSession, StreamUpdate};
